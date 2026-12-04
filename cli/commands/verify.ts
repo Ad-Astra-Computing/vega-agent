@@ -6,9 +6,10 @@ import { parsePublicKey } from "../../src/nix/signing.js";
 import { parseNarInfo } from "../../src/nix/narinfo.js";
 import { checkNarHash } from "../nar-check.js";
 import type { NixPublicKey } from "../../src/nix/types.js";
-import { trustedKeys, pickTrustedKey } from "../keys.js";
+import { parseMlDsaPublicKey, mlDsaKeyName, type MlDsaPublicKey } from "../../src/nix/mldsa.js";
+import { trustedKeys, trustedKeySets, pickTrustedKey, pickTrustedMlDsaKey } from "../keys.js";
 import { fetchUncompressed } from "../../src/http/no-compression.js";
-import { verifyBuild, fullyVerified, withRetry, type Fetcher, type VerifyResult } from "../verify-core.js";
+import { verifyBuild, fullyVerified, pqAcceptable, withRetry, type Fetcher, type VerifyResult } from "../verify-core.js";
 import { boundedFetcher, revocationAuthority } from "../mcp/runtime.js";
 
 const SHARED_KEY_NAME = "vega-cache-1";
@@ -85,38 +86,64 @@ export async function discoverTenant(
   return { url, narText: await nres.text() };
 }
 
-/** Resolve the key to verify against, in order: explicit flag, then a
- * trusted-public-keys entry whose name matches the narinfo's signature, then —
- * for a tenant-scoped cache — the verification key the cache publishes at
- * `<url>/key`. */
-async function resolveKey(cacheUrl: string, sigNames: string[], flag?: string): Promise<NixPublicKey> {
-  if (flag) {
+/** Resolve the keys to verify against. Each comes from an explicit flag, else from a
+ * trusted-public-keys entry whose name matches one of the narinfo's signatures.
+ * The ML-DSA key never comes from the cache. With only an ML-DSA key the check is
+ * post-quantum only, so the cache's own tenant key is not consulted. A
+ * tenant-scoped cache (URL under /tenant/<owner>/<repo>) publishes its own
+ * Ed25519 verification key at `<url>/key`, so verifying your OWN tenant build
+ * needs no prior key setup. The shared scope is deliberately excluded: its
+ * signature must be checked against the pinned shared key, never one served by
+ * the same cache it certifies. Transparency-log inclusion and the NAR re-hash
+ * are verified independently of this key. */
+async function resolveKeys(
+  cacheUrl: string,
+  sigNames: string[],
+  flags: { publicKey?: string; pqKey?: string; requirePq?: boolean },
+): Promise<{ publicKey?: NixPublicKey; pqKey?: MlDsaPublicKey }> {
+  let publicKey: NixPublicKey | undefined;
+  let pqKey: MlDsaPublicKey | undefined;
+  if (flags.publicKey) {
     try {
-      return parsePublicKey(flag);
+      publicKey = parsePublicKey(flags.publicKey);
     } catch {
       fail(`--public-key is not a valid '<name>:<base64>' key`);
     }
   }
-  const pk = pickTrustedKey(await trustedKeys(), sigNames);
-  if (pk) return pk;
-  // A tenant-scoped cache (URL under /tenant/<owner>/<repo>) publishes its own
-  // verification key at <url>/key, so verifying your OWN tenant build needs no
-  // prior key setup. The shared scope is deliberately excluded: its signature
-  // must be checked against the pinned shared key, never one served by the same
-  // cache it certifies. Transparency-log inclusion and the NAR re-hash are
-  // verified independently of this key.
-  if (isTenantScope(cacheUrl)) {
+  if (flags.pqKey) {
+    try {
+      pqKey = parseMlDsaPublicKey(flags.pqKey);
+    } catch {
+      fail(`--pq-key is not a valid ML-DSA-65 '<name>:<base64>' key`);
+    }
+  }
+  if (publicKey === undefined || pqKey === undefined) {
+    const sets = await trustedKeySets();
+    publicKey ??= pickTrustedKey(sets.ed25519, sigNames) ?? undefined;
+    pqKey ??= pickTrustedMlDsaKey(sets.mlDsa65, sigNames) ?? undefined;
+  }
+  if (flags.requirePq && pqKey === undefined) {
+    fail(
+      `--require-pq needs a trusted ML-DSA-65 key, and none matches this build (it is signed by: ${sigNames.join(", ") || "nothing"}).`,
+      [
+        `add the ML-DSA key to trusted-public-keys in nix.conf, or pass it explicitly:`,
+        `  vega verify <hash> --require-pq --pq-key '<name>:<base64>'`,
+        `once the cache advertises it, the key is the publicKeyMlDsa65 field of ${DEFAULT_CONTROL_PLANE}/log/sth`,
+      ],
+    );
+  }
+  if (publicKey === undefined && pqKey === undefined && isTenantScope(cacheUrl)) {
     try {
       const res = await fetchUncompressed(`${cacheUrl}/key`);
       if (res.ok) {
-        const { publicKey } = (await res.json()) as { publicKey?: unknown };
-        if (typeof publicKey === "string") {
-          const name = publicKey.slice(0, publicKey.indexOf(":")).trim();
+        const { publicKey: published } = (await res.json()) as { publicKey?: unknown };
+        if (typeof published === "string") {
+          const name = published.slice(0, published.indexOf(":")).trim();
           if (sigNames.includes(name)) {
             warn(
               `using the tenant key '${name}' published by the cache; pin it with --public-key for third-party verification.`,
             );
-            return parsePublicKey(publicKey);
+            publicKey = parsePublicKey(published);
           }
         }
       }
@@ -124,14 +151,17 @@ async function resolveKey(cacheUrl: string, sigNames: string[], flag?: string): 
       // Fall through to the explicit-key guidance below.
     }
   }
-  fail(
-    `no trusted public key found for this build (it is signed by: ${sigNames.join(", ") || "nothing"}).`,
-    [
-      `add the key to trusted-public-keys in nix.conf, or pass it explicitly:`,
-      `  vega verify <hash> --public-key '${SHARED_KEY_NAME}:<base64>'`,
-      `the shared key is published at ${DEFAULT_CONTROL_PLANE}`,
-    ],
-  );
+  if (publicKey === undefined && pqKey === undefined) {
+    fail(
+      `no trusted public key found for this build (it is signed by: ${sigNames.join(", ") || "nothing"}).`,
+      [
+        `add the key to trusted-public-keys in nix.conf, or pass it explicitly:`,
+        `  vega verify <hash> --public-key '${SHARED_KEY_NAME}:<base64>'`,
+        `the shared key is published at ${DEFAULT_CONTROL_PLANE}`,
+      ],
+    );
+  }
+  return { publicKey, pqKey };
 }
 
 
@@ -151,7 +181,7 @@ function tick(ok: boolean): string {
  * carry, and must never become the authority on a global list.
  */
 export async function sharedKeyForList(
-  verifyingKey: NixPublicKey,
+  verifyingKey: NixPublicKey | undefined,
   flag?: string,
 ): Promise<NixPublicKey | null> {
   const pinned = pickTrustedKey(await trustedKeys(), [SHARED_KEY_NAME]);
@@ -163,7 +193,23 @@ export async function sharedKeyForList(
   // self-made key named vega-cache-1, sign its own empty revocation list with
   // it, and reach a full green "Verified" on a root the user never chose.
   if (!flag) return null;
-  return verifyingKey.name === SHARED_KEY_NAME ? verifyingKey : null;
+  return verifyingKey?.name === SHARED_KEY_NAME ? verifyingKey : null;
+}
+
+/**
+ * The ML-DSA counterpart of {@link sharedKeyForList}: the pinned shared ML-DSA
+ * key, or a `--pq-key` that names it exactly. It comes from the user, never from
+ * the cache, for the same reason.
+ */
+export async function sharedPqKeyForList(
+  pqKey: MlDsaPublicKey | undefined,
+  flag?: string,
+): Promise<MlDsaPublicKey | null> {
+  const name = mlDsaKeyName(SHARED_KEY_NAME);
+  const pinned = pickTrustedMlDsaKey((await trustedKeySets()).mlDsa65, [name]);
+  if (pinned) return pinned;
+  if (!flag) return null;
+  return pqKey?.name === name ? pqKey : null;
 }
 
 /**
@@ -183,6 +229,9 @@ export function verifyExitOk(
   // weaker evidence, it is a different answer, and it applies to a tenant
   // binding as much as a shared one.
   if (r.revocation.revoked === true) return false;
+  // A present ML-DSA signature that does not verify fails the build in every
+  // tier, and a required one that is missing does too.
+  if (!pqAcceptable(r)) return false;
   if (fullyVerified(r) && o.narOk) return true;
   // A tenant scope (--url .../tenant/<owner>/<repo>) is an explicit request to
   // verify a tenant build: a Vega tenant-key signature plus actually-checked
@@ -207,6 +256,11 @@ export function registerVerify(program: Command): void {
     .description("Independently verify a build: signature, transparency log, and NAR bytes")
     .option("--url <url>", "cache URL", DEFAULT_CONTROL_PLANE)
     .option("--public-key <key>", "trusted key to verify against (<name>:<base64>)")
+    .option("--pq-key <key>", "trusted ML-DSA-65 key to verify against (<name>:<base64>)")
+    .option(
+      "--require-pq",
+      "fail unless the ML-DSA signatures on the narinfo and the tree head are present and valid",
+    )
     .option("--no-nar", "skip downloading and re-deriving the NAR hash")
     .option("--max-scan <n>", "max transparency-log entries to scan", (v) => Number(v))
     .option(
@@ -220,6 +274,8 @@ export function registerVerify(program: Command): void {
         opts: {
           url: string;
           publicKey?: string;
+          pqKey?: string;
+          requirePq?: boolean;
           nar: boolean;
           maxScan?: number;
           allowSignatureOnly?: boolean;
@@ -259,7 +315,7 @@ export function registerVerify(program: Command): void {
           );
         }
         const sigNames = narInfo.sigs.map((s) => s.slice(0, s.indexOf(":")).trim()).filter(Boolean);
-        const publicKey = await resolveKey(cacheUrl, sigNames, opts.publicKey);
+        const keys = await resolveKeys(cacheUrl, sigNames, opts);
 
         // Same hardened fetcher the MCP path uses: per-request timeout, a size
         // bound against a hostile giant body, and retry on a transient 5xx so a
@@ -271,9 +327,16 @@ export function registerVerify(program: Command): void {
         // than the narinfo's signers. The constructor derives the origin.
         const result: VerifyResult = await verifyBuild({
           fetcher,
-          revocation: revocationAuthority(cacheUrl, await sharedKeyForList(publicKey, opts.publicKey)),
+          revocation: revocationAuthority(
+            cacheUrl,
+            await sharedKeyForList(keys.publicKey, opts.publicKey),
+            await sharedPqKeyForList(keys.pqKey, opts.pqKey).then((key) =>
+              key === null ? null : { key, required: opts.requirePq === true },
+            ),
+          ),
           info: narInfo,
-          publicKey,
+          ...keys,
+          requirePq: opts.requirePq,
           sharedKeyName: SHARED_KEY_NAME,
           maxScan: opts.maxScan,
         });
@@ -292,12 +355,12 @@ export function registerVerify(program: Command): void {
         // the success criterion. Requires the NAR check (not --no-nar) and the
         // scoped Vega key specifically, never an upstream-mirror signature.
         const narChecked = nar !== null && nar.ok;
-        const tenantOk = isTenantScope(cacheUrl) && sig.ok && sig.scope === "scoped" && narChecked;
+        const tenantOk = isTenantScope(cacheUrl) && sig.ok && pqAcceptable(result) && sig.scope === "scoped" && narChecked;
         // A valid scoped/upstream signature is a real result but NOT full Vega
         // verification; outside a tenant scope it only yields exit 0 when
         // explicitly allowed, so a default CI `vega verify && ...` cannot be
         // satisfied by a signature-only build.
-        const signatureOnlyOk = sig.ok && narOk && sig.scope !== "shared" && !t.found;
+        const signatureOnlyOk = sig.ok && narOk && pqAcceptable(result) && sig.scope !== "shared" && !t.found;
         const revoked = result.revocation.revoked === true;
         const exitOk = verifyExitOk(result, {
           narOk,
@@ -332,6 +395,11 @@ export function registerVerify(program: Command): void {
             t.found ? `${tick(true)}  entry #${t.index} (scanned ${t.scanned})` : pc.red("not found"),
           ]);
           if (t.found) rows.push(["Inclusion proof", `${tick(t.leafHashOk && t.inclusionOk)}`]);
+        }
+        if (result.pq !== undefined) {
+          const pqLabel = (state: string): string => (state === "ok" ? tick(true) : state === "invalid" ? tick(false) : pc.yellow(state));
+          rows.push([`ML-DSA signature (${result.pq.keyName})`, pqLabel(result.pq.narinfo)]);
+          if (result.pq.sth !== "not-applicable") rows.push(["ML-DSA tree head cosignature", pqLabel(result.pq.sth)]);
         }
         if (nar) rows.push(["NAR bytes", `${tick(nar.ok)}  ${pc.gray(nar.detail)}`]);
         keyValues(rows);

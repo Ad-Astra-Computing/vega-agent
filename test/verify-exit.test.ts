@@ -79,3 +79,38 @@ describe("verifyExitOk", () => {
     expect(verifyExitOk(result(), { ...ok, narOk: false })).toBe(false);
   });
 });
+
+describe("verifyExitOk with an ML-DSA signature", () => {
+  const pq = (narinfo: "ok" | "missing" | "invalid", sth: "ok" | "missing" | "invalid" | "not-applicable", required: boolean) => ({
+    keyName: "vega-cache-mldsa65-1",
+    narinfo,
+    sth,
+    required,
+  });
+
+  it("fails a present ML-DSA signature that does not verify, even when Ed25519 does", () => {
+    expect(verifyExitOk(result({ pq: pq("invalid", "ok", false) }), ok)).toBe(false);
+    expect(verifyExitOk(result({ pq: pq("ok", "invalid", false) }), ok)).toBe(false);
+  });
+
+  it("fails a missing ML-DSA signature only when it is required", () => {
+    expect(verifyExitOk(result({ pq: pq("missing", "missing", true) }), ok)).toBe(false);
+    expect(verifyExitOk(result({ pq: pq("missing", "missing", false) }), ok)).toBe(true);
+  });
+
+  it("applies to a tenant build in a tenant scope", () => {
+    const tenant = (state: "ok" | "invalid") =>
+      result({
+        signature: { ok: true, keyName: "vega-t-1", scope: "scoped" },
+        transparency: { ...result().transparency, found: false },
+        pq: pq(state, "not-applicable", true),
+      });
+    expect(verifyExitOk(tenant("ok"), { ...ok, tenantScope: true })).toBe(true);
+    expect(verifyExitOk(tenant("invalid"), { ...ok, tenantScope: true })).toBe(false);
+  });
+
+  it("does not let a revoked build through on an ML-DSA pass", () => {
+    expect(verifyExitOk(result({ revocation: { revoked: true }, pq: pq("ok", "ok", true) }), ok)).toBe(false);
+  });
+});
+
