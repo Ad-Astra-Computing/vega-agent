@@ -4,6 +4,10 @@
  * cache. The command layer (commands/verify.ts) adds Node-only steps: resolving
  * the trusted key and re-deriving the NAR hash by downloading the archive.
  *
+ * With an ML-DSA-65 key (the post-quantum signature, docs/specs/0010) the same
+ * checks also run under that key. The key is trusted exactly like the Ed25519
+ * one: from the user's configuration or a flag, never from the cache.
+ *
  * What "verify" proves, using only primitives Vega already ships:
  *   1. the cache's signature on the narinfo is valid under a key you trust,
  *   2. the signed tree head (STH) is validly signed under that key,
@@ -15,6 +19,7 @@
 import { fingerprint } from "../src/nix/fingerprint.js";
 import { verifyNarInfo, verifyBytes } from "../src/nix/signing.js";
 import { leafHash, verifyInclusion } from "../src/transparency/merkle.js";
+import { mlDsaKeyName, verifyMlDsa, verifyNarInfoMlDsa, type MlDsaPublicKey } from "../src/nix/mldsa.js";
 import type { NarInfo, NixPublicKey } from "../src/nix/types.js";
 
 /** A minimal response shape so tests can supply an in-memory fetcher. */
@@ -72,6 +77,8 @@ export interface Sth {
   rootHash: string;
   timestamp: number;
   signature?: string;
+  /** The ML-DSA-65 cosignature; present once the deployment advertises its key. */
+  signatureMlDsa65?: string;
 }
 
 export interface InclusionProof {
@@ -134,6 +141,18 @@ export function verifySth(pk: NixPublicKey, sth: Sth): boolean {
   return sth.signature !== undefined && verifyBytes(pk, sthMessage(sth), sth.signature);
 }
 
+/** Verify the ML-DSA cosignature of the STH: missing, valid or invalid. */
+export function pqSthState(pk: MlDsaPublicKey, sth: Sth): "ok" | "missing" | "invalid" {
+  if (typeof sth.signatureMlDsa65 !== "string") return "missing";
+  return verifyMlDsa(pk, sthMessage(sth), sth.signatureMlDsa65) ? "ok" : "invalid";
+}
+
+function pqNarInfoState(pk: MlDsaPublicKey, info: NarInfo): "ok" | "missing" | "invalid" {
+  const own = info.sigs.filter((sig) => sig.slice(0, sig.indexOf(":")) === pk.name);
+  if (own.length === 0) return "missing";
+  return own.some((sig) => verifyNarInfoMlDsa(info, sig, pk)) ? "ok" : "invalid";
+}
+
 export function parseLeaf(data: string): PromotionLeaf | null {
   try {
     const o = JSON.parse(data) as PromotionLeaf;
@@ -177,6 +196,8 @@ export function verifyLeafInclusion(
   return { leafHashOk, inclusionOk };
 }
 
+export type PqState = "ok" | "missing" | "invalid";
+
 export interface VerifyResult {
   storePath: string;
   narHash: string;
@@ -204,6 +225,8 @@ export interface VerifyResult {
     scanned: number;
     note?: string;
   };
+  /** Present when an ML-DSA key was supplied. `sth` is "not-applicable" outside the shared tier. */
+  pq?: { keyName: string; narinfo: PqState; sth: PqState | "not-applicable"; required: boolean };
 }
 
 export interface VerifyOptions {
@@ -213,8 +236,12 @@ export interface VerifyOptions {
    * signature, the log binding, and by the caller for the NAR bytes too, so
    * every check is against the same document). */
   info: NarInfo;
-  /** The key the user trusts (from nix.conf or a flag, never the cache). */
-  publicKey: NixPublicKey;
+  /** The Ed25519 key the user trusts (from nix.conf or a flag, never the cache). */
+  publicKey?: NixPublicKey;
+  /** The ML-DSA-65 key the user trusts. Without `publicKey` it is the only key, and every check runs under it. */
+  pqKey?: MlDsaPublicKey;
+  /** Fail unless the ML-DSA signature on the narinfo and the tree head are present and valid. */
+  requirePq?: boolean;
   /** The shared/global key name; a match means a globally-trusted binding. */
   sharedKeyName: string;
   /** Upper bound on how many log entries to scan when locating the leaf. */
@@ -263,6 +290,12 @@ export interface RevocationAuthority {
   fetcher: Fetcher;
   /** The user's pinned shared key, or null when they have pinned none. */
   sharedKey: NixPublicKey | null;
+  /**
+   * The pinned shared ML-DSA key, which checks the list's cosignature. Optional
+   * so a consumer that does not support ML-DSA stays on Ed25519. With no
+   * `sharedKey`, this key alone authenticates the list.
+   */
+  pq?: { key: MlDsaPublicKey; required: boolean } | null;
 }
 
 /** A revocation as the control plane publishes it. */
@@ -298,10 +331,11 @@ interface RevocationEntry {
  */
 async function checkRevoked(
   fetcher: Fetcher,
-  publicKey: NixPublicKey,
+  publicKey: NixPublicKey | null,
+  pq: RevocationAuthority["pq"],
   storePath: string,
 ): Promise<VerifyResult["revocation"]> {
-  let body: { revocations?: unknown; signature?: unknown; at?: unknown; total?: unknown };
+  let body: { revocations?: unknown; signature?: unknown; signatureMlDsa65?: unknown; at?: unknown; total?: unknown };
   try {
     body = (await getJson(fetcher, "/api/revocations")) as typeof body;
   } catch {
@@ -309,7 +343,7 @@ async function checkRevoked(
   }
   const list = body.revocations;
   if (!Array.isArray(list)) return { revoked: null, note: "revocation list malformed" };
-  if (typeof body.signature !== "string" || body.signature === "") {
+  if (publicKey !== null && (typeof body.signature !== "string" || body.signature === "")) {
     return { revoked: null, note: "revocation list is unsigned" };
   }
   const at = typeof body.at === "number" ? body.at : NaN;
@@ -321,8 +355,16 @@ async function checkRevoked(
   // order and JSON.stringify re-emits it, so a list that round-trips unchanged
   // reproduces the signed bytes.
   const msg = new TextEncoder().encode(`vega-revocations:v2:${at}:${total}:${JSON.stringify(list)}`);
-  if (!verifyBytes(publicKey, msg, body.signature)) {
+  if (publicKey !== null && !verifyBytes(publicKey, msg, body.signature as string)) {
     return { revoked: null, note: "revocation list signature did not verify" };
+  }
+  if (pq) {
+    const cosig = typeof body.signatureMlDsa65 === "string" ? body.signatureMlDsa65 : "";
+    if (cosig === "") {
+      if (publicKey === null || pq.required) return { revoked: null, note: "revocation list has no ML-DSA cosignature" };
+    } else if (!verifyMlDsa(pq.key, msg, cosig)) {
+      return { revoked: null, note: "revocation list ML-DSA cosignature did not verify" };
+    }
   }
   // A validly-signed answer can still be the wrong answer. Stale means it may
   // predate the revocation being looked for; truncated means the entry may be
@@ -342,20 +384,29 @@ async function checkRevoked(
 }
 
 export async function verifyBuild(opts: VerifyOptions): Promise<VerifyResult> {
-  const { fetcher, info, publicKey, sharedKeyName } = opts;
+  const { fetcher, info, publicKey, pqKey, sharedKeyName } = opts;
+  if (publicKey === undefined && pqKey === undefined) throw new Error("verifyBuild needs a trusted key");
+  const pqOnly = publicKey === undefined;
+  const required = opts.requirePq === true || pqOnly;
 
   // 1. Signature: accept iff some Sig validates under the trusted key. The key
   // name classifies the binding: the global shared key, a scoped Vega key
   // (vega-<owner>/<tenant>/<view>-1), or an upstream mirror key (e.g.
   // cache.nixos.org-1) for a path Vega only proxies.
-  const sigOk = info.sigs.some((sig) => verifyNarInfo(info, sig, publicKey));
+  const keyName = publicKey?.name ?? pqKey!.name;
+  const pqNarinfo = pqKey === undefined ? undefined : pqNarInfoState(pqKey, info);
+  const sigOk = publicKey !== undefined ? info.sigs.some((sig) => verifyNarInfo(info, sig, publicKey)) : pqNarinfo === "ok";
   const scope: "shared" | "scoped" | "upstream" =
-    publicKey.name === sharedKeyName ? "shared" : publicKey.name.startsWith("vega-") ? "scoped" : "upstream";
+    keyName === sharedKeyName || keyName === mlDsaKeyName(sharedKeyName)
+      ? "shared"
+      : keyName.startsWith("vega-")
+        ? "scoped"
+        : "upstream";
 
   const result: VerifyResult = {
     storePath: info.storePath,
     narHash: info.narHash,
-    signature: { ok: sigOk, keyName: publicKey.name, scope },
+    signature: { ok: sigOk, keyName, scope },
     transparency: {
       found: false,
       index: null,
@@ -372,24 +423,28 @@ export async function verifyBuild(opts: VerifyOptions): Promise<VerifyResult> {
   // tier it sits in, and the scoped/upstream return below would otherwise skip
   // the question entirely.
   const revKey = opts.revocation.sharedKey;
+  const revPq = opts.revocation.pq ?? null;
   result.revocation =
-    revKey === null
+    revKey === null && revPq === null
       ? { revoked: null, note: "no pinned shared key to authenticate the revocation list" }
-      : await checkRevoked(opts.revocation.fetcher, revKey, info.storePath);
+      : await checkRevoked(opts.revocation.fetcher, revKey, revPq, info.storePath);
 
   // Only the shared tier is promoted into the global transparency log; scoped
   // Vega bindings and upstream mirrors are signature-only by design.
   if (scope !== "shared") {
+    if (pqKey !== undefined) result.pq = { keyName: pqKey.name, narinfo: pqNarinfo!, sth: "not-applicable", required };
     result.transparency.note =
       scope === "upstream"
-        ? `mirrored upstream (signed by ${publicKey.name}); not a Vega trust statement`
+        ? `mirrored upstream (signed by ${keyName}); not a Vega trust statement`
         : "scoped binding: signature-only, not in the global transparency log";
     return result;
   }
 
   // 2. Signed tree head.
   const sth = (await getJson(fetcher, "/log/sth")) as Sth;
-  result.transparency.sthVerified = verifySth(publicKey, sth);
+  const pqSth = pqKey === undefined ? undefined : pqSthState(pqKey, sth);
+  if (pqKey !== undefined) result.pq = { keyName: pqKey.name, narinfo: pqNarinfo!, sth: pqSth!, required };
+  result.transparency.sthVerified = publicKey !== undefined ? verifySth(publicKey, sth) : pqSth === "ok";
 
   // 3. Locate the promotion leaf for this exact build by scanning the log. The
   // log is append-only (index 0 is the oldest entry), so scan NEWEST-first: a
@@ -433,9 +488,21 @@ export async function verifyBuild(opts: VerifyOptions): Promise<VerifyResult> {
   return result;
 }
 
+/**
+ * The ML-DSA part of a verdict. A signature that is present under a trusted key
+ * and wrong is a failure even when ML-DSA is optional; absence only fails when
+ * it is required. True when no ML-DSA key was supplied.
+ */
+export function pqAcceptable(r: VerifyResult): boolean {
+  if (r.pq === undefined) return true;
+  if (r.pq.narinfo === "invalid" || r.pq.sth === "invalid") return false;
+  return !r.pq.required || (r.pq.narinfo === "ok" && (r.pq.sth === "ok" || r.pq.sth === "not-applicable"));
+}
+
 /** Every check that must hold for a fully-verified shared build. */
 export function fullyVerified(r: VerifyResult): boolean {
   return (
+    pqAcceptable(r) &&
     r.signature.ok &&
     r.signature.scope === "shared" &&
     // Strictly false, never merely "not true": a binding whose revocation

@@ -27,10 +27,15 @@ const NAR_TIMEOUT_MS = 120_000; // NARs can be large but must still terminate
  * wrong place and get "unknown" for every build. Every consumer goes through
  * this, so there is one definition of where to ask and who to believe.
  */
-export function revocationAuthority(cacheUrl: string, sharedKey: NixPublicKey | null): RevocationAuthority {
+export function revocationAuthority(
+  cacheUrl: string,
+  sharedKey: NixPublicKey | null,
+  pq: RevocationAuthority["pq"] = null,
+): RevocationAuthority {
   return {
     fetcher: withRetry(boundedFetcher(new URL(cacheUrl).origin, MAX_RESPONSE_BYTES)),
     sharedKey,
+    pq,
   };
 }
 

@@ -12,24 +12,47 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
 import { parsePublicKey } from "../src/nix/signing.js";
+import { parseMlDsaPublicKey, type MlDsaPublicKey } from "../src/nix/mldsa.js";
 import type { NixPublicKey } from "../src/nix/types.js";
 
 const execFileP = promisify(execFile);
 
+export interface TrustedKeySets {
+  ed25519: Map<string, NixPublicKey>;
+  mlDsa65: Map<string, MlDsaPublicKey>;
+}
+
+/** Sort whitespace-separated `<name>:<base64>` tokens into the two key types by their decoded size. */
+export function parseTrustedKeys(raw: string, into: TrustedKeySets = { ed25519: new Map(), mlDsa65: new Map() }): TrustedKeySets {
+  for (const tok of raw.split(/\s+/)) {
+    const t = tok.trim();
+    if (!t.includes(":")) continue;
+    try {
+      const pk = parsePublicKey(t);
+      into.ed25519.set(pk.name, pk);
+      continue;
+    } catch {
+      /* not an Ed25519 key */
+    }
+    try {
+      const pk = parseMlDsaPublicKey(t);
+      into.mlDsa65.set(pk.name, pk);
+    } catch {
+      /* skip malformed */
+    }
+  }
+  return into;
+}
+
 /** Collect the keys Nix already trusts: `nix config show`, then the config files. */
 export async function trustedKeys(): Promise<Map<string, NixPublicKey>> {
-  const out = new Map<string, NixPublicKey>();
+  return (await trustedKeySets()).ed25519;
+}
+
+export async function trustedKeySets(): Promise<TrustedKeySets> {
+  const out: TrustedKeySets = { ed25519: new Map(), mlDsa65: new Map() };
   const add = (raw: string) => {
-    for (const tok of raw.split(/\s+/)) {
-      const t = tok.trim();
-      if (!t.includes(":")) continue;
-      try {
-        const pk = parsePublicKey(t);
-        out.set(pk.name, pk);
-      } catch {
-        /* skip malformed */
-      }
-    }
+    parseTrustedKeys(raw, out);
   };
   try {
     const { stdout } = await execFileP("nix", ["config", "show", "trusted-public-keys"]);
@@ -56,6 +79,15 @@ export function pickTrustedKey(
   trusted: Map<string, NixPublicKey>,
   sigNames: string[],
 ): NixPublicKey | null {
+  for (const name of sigNames) {
+    const pk = trusted.get(name);
+    if (pk) return pk;
+  }
+  return null;
+}
+
+/** First trusted ML-DSA key whose name matches one of the narinfo's signature names. */
+export function pickTrustedMlDsaKey(trusted: Map<string, MlDsaPublicKey>, sigNames: string[]): MlDsaPublicKey | null {
   for (const name of sigNames) {
     const pk = trusted.get(name);
     if (pk) return pk;

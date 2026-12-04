@@ -4,9 +4,11 @@ import { formatNarInfo } from "../src/nix/narinfo.js";
 import { fingerprint } from "../src/nix/fingerprint.js";
 import { leafHash, merkleRoot, inclusionProof } from "../src/transparency/merkle.js";
 import type { NarInfo } from "../src/nix/types.js";
+import { masterMlDsaKey, parseMlDsaPublicKey, formatMlDsaPublicKey, signNarInfoMlDsa, signMlDsa } from "../src/nix/mldsa.js";
 import {
   verifyBuild,
   fullyVerified,
+  pqAcceptable,
   sthMessage,
   type Fetcher,
   type Sth,
@@ -24,7 +26,12 @@ function hex(b: Uint8Array): string {
 // leaf among decoys, a signed tree head, and an inclusion proof. Everything is
 // produced with the real primitives so the test exercises the genuine crypto.
 function scenario(
-  opts: { keyName?: string; tamper?: (f: Fixture) => void; revocations?: (f: Fixture) => unknown[] } = {},
+  opts: {
+    keyName?: string;
+    tamper?: (f: Fixture) => void;
+    revocations?: (f: Fixture) => unknown[];
+    revCosign?: "good" | "bad";
+  } = {},
 ) {
   const master = generateKeyPair(opts.keyName ?? "vega-cache-1").secret;
   const pub = derivePublicKey(master);
@@ -89,17 +96,22 @@ function scenario(
       [`/log/proof/inclusion/${f.proof.index}`]: f.proof,
       "/api/revocations": (() => {
         const at = Date.now();
+        const msg = new TextEncoder().encode(
+          `vega-revocations:v2:${at}:${revList.length}:${JSON.stringify(revList)}`,
+        );
+        const cosigned = opts.revCosign === undefined ? {} : {
+          signatureMlDsa65: signMlDsa(
+            masterMlDsaKey(master),
+            opts.revCosign === "good" ? msg : new TextEncoder().encode(`${at}`),
+          ),
+        };
         return {
           v: 2,
           revocations: revList,
           total: revList.length,
           at,
-          signature: signBytes(
-            master,
-            new TextEncoder().encode(
-              `vega-revocations:v2:${at}:${revList.length}:${JSON.stringify(revList)}`,
-            ),
-          ),
+          signature: signBytes(master, msg),
+          ...cosigned,
         };
       })(),
     };
@@ -368,5 +380,182 @@ describe("verifyBuild", () => {
     expect(r.transparency.found).toBe(true);
     expect(r.transparency.index).toBe(2);
     expect(r.transparency.scanned).toBe(2);
+  });
+});
+
+describe("verifyBuild with an ML-DSA key", () => {
+  const SHARED = "vega-cache-1";
+  const withPq = (opts: { narinfo?: boolean; sth?: boolean; tamper?: (f: Fixture) => void } = {}) => {
+    const s = scenario({
+      tamper: (f) => {
+        const key = masterMlDsaKey(f.master);
+        if (opts.narinfo !== false) f.info.sigs.push(signNarInfoMlDsa(f.info, key));
+        if (opts.sth !== false) f.sth.signatureMlDsa65 = signMlDsa(key, sthMessage(f.sth));
+        opts.tamper?.(f);
+      },
+    });
+    const pq = parseMlDsaPublicKey(formatMlDsaPublicKey(masterMlDsaKey(s.info.master)));
+    return { ...s, pq };
+  };
+
+  it("verifies the narinfo signature and the tree head cosignature beside Ed25519", async () => {
+    const { fetcher, sharedPub, pub, info, pq } = withPq();
+    const r = await verifyBuild({ fetcher, revocation: { fetcher, sharedKey: sharedPub }, info: info.info, publicKey: pub, pqKey: pq, requirePq: true, sharedKeyName: SHARED });
+    expect(r.pq).toEqual({ keyName: pq.name, narinfo: "ok", sth: "ok", required: true });
+    expect(fullyVerified(r)).toBe(true);
+  });
+
+  it("verifies with the ML-DSA key alone, so an Ed25519 break does not matter", async () => {
+    const { fetcher, sharedPub, info, pq } = withPq();
+    const r = await verifyBuild({ fetcher, revocation: { fetcher, sharedKey: sharedPub }, info: info.info, pqKey: pq, sharedKeyName: SHARED });
+    expect(r.signature).toEqual({ ok: true, keyName: pq.name, scope: "shared" });
+    expect(r.transparency.sthVerified).toBe(true);
+    expect(r.pq?.required).toBe(true);
+    expect(fullyVerified(r)).toBe(true);
+  });
+
+  it("does not accept an Ed25519 signature in place of the ML-DSA one when only ML-DSA is trusted", async () => {
+    const { fetcher, sharedPub, info, pq } = withPq({ narinfo: false });
+    const r = await verifyBuild({ fetcher, revocation: { fetcher, sharedKey: sharedPub }, info: info.info, pqKey: pq, sharedKeyName: SHARED });
+    expect(r.signature.ok).toBe(false);
+    expect(r.pq?.narinfo).toBe("missing");
+    expect(fullyVerified(r)).toBe(false);
+  });
+
+  it("fails --require-pq when the narinfo carries no ML-DSA signature", async () => {
+    const { fetcher, sharedPub, pub, info, pq } = withPq({ narinfo: false });
+    const r = await verifyBuild({ fetcher, revocation: { fetcher, sharedKey: sharedPub }, info: info.info, publicKey: pub, pqKey: pq, requirePq: true, sharedKeyName: SHARED });
+    expect(r.pq?.narinfo).toBe("missing");
+    expect(fullyVerified(r)).toBe(false);
+  });
+
+  it("fails --require-pq when a stripped tree head lacks its cosignature", async () => {
+    const { fetcher, sharedPub, pub, info, pq } = withPq({ sth: false });
+    const r = await verifyBuild({ fetcher, revocation: { fetcher, sharedKey: sharedPub }, info: info.info, publicKey: pub, pqKey: pq, requirePq: true, sharedKeyName: SHARED });
+    expect(r.pq?.sth).toBe("missing");
+    expect(fullyVerified(r)).toBe(false);
+  });
+
+  it("reports a missing ML-DSA signature without failing when it is not required", async () => {
+    const { fetcher, sharedPub, pub, info, pq } = withPq({ narinfo: false, sth: false });
+    const r = await verifyBuild({ fetcher, revocation: { fetcher, sharedKey: sharedPub }, info: info.info, publicKey: pub, pqKey: pq, sharedKeyName: SHARED });
+    expect(r.pq).toEqual({ keyName: pq.name, narinfo: "missing", sth: "missing", required: false });
+    expect(fullyVerified(r)).toBe(true);
+  });
+
+  it("fails an ML-DSA signature that is present but wrong even when not required", async () => {
+    const other = parseMlDsaPublicKey(formatMlDsaPublicKey({ ...masterMlDsaKey(generateKeyPair("vega-cache-1").secret) }));
+    const { fetcher, sharedPub, pub, info } = withPq();
+    const r = await verifyBuild({ fetcher, revocation: { fetcher, sharedKey: sharedPub }, info: info.info, publicKey: pub, pqKey: other, sharedKeyName: SHARED });
+    expect(r.pq?.narinfo).toBe("invalid");
+    expect(r.pq?.sth).toBe("invalid");
+    expect(fullyVerified(r)).toBe(false);
+  });
+
+  it("fails when the tree head cosignature does not match its message", async () => {
+    const { fetcher, sharedPub, pub, info, pq } = withPq({
+      tamper: (f) => {
+        f.sth.signatureMlDsa65 = signMlDsa(masterMlDsaKey(f.master), sthMessage({ ...f.sth, size: f.sth.size + 1 }));
+      },
+    });
+    const r = await verifyBuild({ fetcher, revocation: { fetcher, sharedKey: sharedPub }, info: info.info, publicKey: pub, pqKey: pq, sharedKeyName: SHARED });
+    expect(r.pq?.sth).toBe("invalid");
+    expect(fullyVerified(r)).toBe(false);
+  });
+
+  it("leaves the result without a pq section when no ML-DSA key is given", async () => {
+    const { fetcher, sharedPub, pub, info } = withPq();
+    const r = await verifyBuild({ fetcher, revocation: { fetcher, sharedKey: sharedPub }, info: info.info, publicKey: pub, sharedKeyName: SHARED });
+    expect(r.pq).toBeUndefined();
+    expect(fullyVerified(r)).toBe(true);
+  });
+
+  it("requires some key", async () => {
+    const { fetcher, sharedPub, info } = withPq();
+    await expect(verifyBuild({ fetcher, revocation: { fetcher, sharedKey: sharedPub }, info: info.info, sharedKeyName: SHARED })).rejects.toThrow(/key/);
+  });
+});
+
+describe("pqAcceptable for a scoped tier", () => {
+  it("lets a scoped build pass the ML-DSA check without a tree head, and fails a bad signature", async () => {
+    const scoped = (bad: boolean) => {
+      const s = scenario({
+        keyName: "vega-owner-42-1",
+        tamper: (f) => {
+          const key = masterMlDsaKey(bad ? generateKeyPair("vega-owner-42-1").secret : f.master);
+          f.info.sigs.push(signNarInfoMlDsa(f.info, key));
+        },
+      });
+      const pq = parseMlDsaPublicKey(formatMlDsaPublicKey(masterMlDsaKey(s.info.master)));
+      return verifyBuild({ fetcher: s.fetcher, revocation: { fetcher: s.fetcher, sharedKey: s.sharedPub }, info: s.info.info, publicKey: s.pub, pqKey: pq, requirePq: true, sharedKeyName: "vega-cache-1" });
+    };
+    const good = await scoped(false);
+    expect(good.pq).toMatchObject({ narinfo: "ok", sth: "not-applicable", required: true });
+    expect(pqAcceptable(good)).toBe(true);
+    expect(pqAcceptable(await scoped(true))).toBe(false);
+  });
+});
+
+describe("revocation list authenticated by the ML-DSA cosignature", () => {
+  const authority = (s: ReturnType<typeof scenario>, o: { ed: boolean; required?: boolean }) => ({
+    fetcher: s.fetcher,
+    sharedKey: o.ed ? s.sharedPub : null,
+    pq: {
+      key: parseMlDsaPublicKey(formatMlDsaPublicKey(masterMlDsaKey(s.master))),
+      required: o.required ?? false,
+    },
+  });
+  const run = (s: ReturnType<typeof scenario>, revocation: ReturnType<typeof authority>, pqOnly = false) =>
+    verifyBuild({
+      fetcher: s.fetcher,
+      revocation,
+      info: s.info.info,
+      ...(pqOnly ? {} : { publicKey: s.pub }),
+      pqKey: revocation.pq.key,
+      sharedKeyName: "vega-cache-1",
+    });
+  const withSig = (s: ReturnType<typeof scenario>) => {
+    const k = masterMlDsaKey(s.master);
+    s.info.info.sigs.push(signNarInfoMlDsa(s.info.info, k));
+    return s;
+  };
+  const revoke = (f: Fixture) => [
+    { hash: f.hashId, storePath: f.info.storePath, reason: "withdrawn", at: 9 },
+  ];
+
+  it("accepts a list whose cosignature verifies, beside the Ed25519 signature", async () => {
+    const s = scenario({ revCosign: "good" });
+    const r = await run(s, authority(s, { ed: true, required: true }));
+    expect(r.revocation).toEqual({ revoked: false });
+  });
+
+  it("authenticates the list by the cosignature alone when no Ed25519 key is pinned", async () => {
+    const s = withSig(scenario({ revCosign: "good", revocations: revoke }));
+    const r = await run(s, authority(s, { ed: false }), true);
+    expect(r.revocation).toMatchObject({ revoked: true, reason: "withdrawn" });
+  });
+
+  it("returns unknown when the only authenticator is absent", async () => {
+    const s = withSig(scenario());
+    const r = await run(s, authority(s, { ed: false }), true);
+    expect(r.revocation).toEqual({ revoked: null, note: "revocation list has no ML-DSA cosignature" });
+  });
+
+  it("returns unknown when the cosignature is required and missing", async () => {
+    const s = scenario();
+    const r = await run(s, authority(s, { ed: true, required: true }));
+    expect(r.revocation).toEqual({ revoked: null, note: "revocation list has no ML-DSA cosignature" });
+  });
+
+  it("lets Ed25519 alone authenticate when the cosignature is optional and missing", async () => {
+    const s = scenario();
+    const r = await run(s, authority(s, { ed: true }));
+    expect(r.revocation).toEqual({ revoked: false });
+  });
+
+  it("returns unknown for a cosignature that does not match the list, even when Ed25519 verifies", async () => {
+    const s = scenario({ revCosign: "bad" });
+    const r = await run(s, authority(s, { ed: true }));
+    expect(r.revocation).toEqual({ revoked: null, note: "revocation list ML-DSA cosignature did not verify" });
   });
 });
