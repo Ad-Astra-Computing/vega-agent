@@ -99,7 +99,19 @@ list is signed, and carries the time it was produced and how many entries exist,
 so a replayed or truncated answer is reported as unknown rather than as clean;
 a list older than six hours counts as unknown, and so does one this cache will
 not serve. Full verification does not pass on an unknown; the weaker tenant and
-`--allow-signature-only` results, which ask for less to begin with, still do. `vega diff` rebuilds locally and tells you whether a
+`--allow-signature-only` results, which ask for less to begin with, still do.
+
+With `--pq-key '<name>:<base64>'`, or an ML-DSA-65 entry in `trusted-public-keys`,
+`vega verify` also checks the post-quantum signature a cache publishes beside
+the Ed25519 one: the narinfo signature, the tree head cosignature and the
+revocation list cosignature. The key always comes from you, never from the
+cache. A present signature that does not verify fails the build. `--require-pq`
+also fails a build that carries none. With only an ML-DSA key and no Ed25519
+key, every check runs under the ML-DSA key alone, which is the one setting that
+holds against a forged Ed25519 signature. Stock Nix does not accept an ML-DSA
+entry in `trusted-public-keys`, so keep that entry to a Nix that supports it.
+
+`vega diff` rebuilds locally and tells you whether a
 build is reproducible, naming the cause of any divergence. `vega gate` builds an
 installable, diffs its dependency closure against a committed `vega-closure.lock`
 baseline, and emits `allow`/`warn`/`deny`, exiting non-zero on `deny`, so CI can

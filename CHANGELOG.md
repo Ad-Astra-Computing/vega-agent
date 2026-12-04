@@ -16,6 +16,13 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ### Added
 
+- `vega verify --pq-key` and `--require-pq` check the ML-DSA-65 signature a
+  cache publishes beside the Ed25519 one: the narinfo signature, the tree head
+  cosignature and the revocation list cosignature. The ML-DSA key comes from the
+  flag or `trusted-public-keys`, never from the cache. A present signature that
+  does not verify always fails, and `--require-pq` also fails a missing one. With
+  only an ML-DSA key, every check and the revocation list are authenticated under
+  that key alone.
 - `vega fleet status` lists your reproduction workers and your enrolled
   builders, each kind with its own release, versions, update state and last
   report. `vega worker status` still shows workers alone.
