@@ -3,7 +3,7 @@ import pc from "picocolors";
 import { controlPlaneFor, safeError } from "../context.js";
 import { githubDeviceToken } from "../github-auth.js";
 import { fetchUncompressed } from "../../src/http/no-compression.js";
-import { success, info, fail, confirm, isTTY, star, jsonEvent } from "../ui.js";
+import { success, info, fail, confirm, canPrompt, star, jsonEvent } from "../ui.js";
 
 export interface ContactDeps {
   url: string;
@@ -343,7 +343,7 @@ export function registerWorker(program: Command): void {
         const d = deps(opts, `vega worker contact set ${address}`);
         const r = await runContactSet(d, address, { yes: opts.yes === true, ask: confirm, say: info });
         if (r === "declined") {
-          fail("aborted (no address sent).", isTTY ? undefined : [`vega worker contact set ${address} --yes`]);
+          fail("aborted (no address sent).", canPrompt() ? undefined : [`vega worker contact set ${address} --yes`]);
         }
         success(`Vega sends a confirmation message to ${pc.bold(address.trim())} if it can.`);
         info("  Alerts start once you follow the link in it. The link works for 24 hours.");

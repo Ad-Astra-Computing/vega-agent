@@ -58,6 +58,12 @@ export function sanitizeForTerminal(text: string): string {
     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\u202A-\u202E\u2066-\u2069]/g, "");
 }
 
+/** For a value that must stay on one line: line breaks, tabs and carriage returns
+ * would otherwise let a server-supplied field start a forged row of its own. */
+export function sanitizeLine(text: string): string {
+  return sanitizeForTerminal(text).replace(/[\r\n\t]+/g, " ");
+}
+
 /** Defensively parse the response body: a malformed or partial group is
  * dropped rather than rendered half-formed, and nothing here trusts the
  * server's shape beyond checking it. */
@@ -84,14 +90,16 @@ export function parseGroups(body: unknown): BlockingGroup[] {
  * how many candidates it blocks, and the excerpt attributed to the builder
  * (never presented as Vega's own words) and run through the terminal wall. */
 export function formatGroup(g: BlockingGroup): string[] {
+  const drv = sanitizeLine(g.drv);
+  const diagnosis = sanitizeLine(g.diagnosis);
   const lines = [
-    pc.bold(g.drv),
-    `  cause:      ${diagnosisLabel(g.diagnosis)} (${pc.gray(g.diagnosis)})`,
+    pc.bold(drv),
+    `  cause:      ${diagnosisLabel(diagnosis)} (${pc.gray(diagnosis)})`,
     `  candidates: ${g.candidateCount}`,
   ];
   if (g.excerpt !== null && g.excerpt !== "") {
     lines.push("  from the builder's own output, not Vega's:");
-    for (const line of sanitizeForTerminal(g.excerpt).split("\n")) {
+    for (const line of sanitizeForTerminal(g.excerpt).replace(/\r/g, "").split("\n")) {
       lines.push(pc.gray(`    | ${line}`));
     }
   }

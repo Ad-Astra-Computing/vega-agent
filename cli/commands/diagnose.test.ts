@@ -69,6 +69,9 @@ describe("parseGroups", () => {
   });
 });
 
+// The renderer styles its own output with SGR codes when colour is on (CI); only escapes beyond those are a leak.
+const stripStyle = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, "");
+
 describe("formatGroup", () => {
   it("attributes the excerpt to the builder, never to Vega, and never prints an escape sequence raw", () => {
     const g: BlockingGroup = {
@@ -81,6 +84,32 @@ describe("formatGroup", () => {
     expect(lines).toContain("from the builder's own output, not Vega's");
     expect(lines).not.toContain("\x1b[31m");
     expect(lines).toContain("operation not permitted");
+  });
+
+  it("never prints an escape sequence from the derivation path or the diagnosis code raw", () => {
+    const g: BlockingGroup = {
+      drv: "/nix/store/x-\x1b]0;owned\x07evil.drv",
+      diagnosis: "made-up\x1b[2J\u202e",
+      candidateCount: 1,
+      excerpt: null,
+    };
+    const lines = stripStyle(formatGroup(g).join("\n"));
+    expect(lines).not.toContain("\x1b");
+    expect(lines).not.toContain("\x07");
+    expect(lines).not.toContain("\u202e");
+  });
+
+  it("keeps the derivation, the diagnosis and every excerpt line on rows it controls", () => {
+    const g: BlockingGroup = {
+      drv: "/nix/store/x.drv\n  cause:      forged",
+      diagnosis: "other\r  candidates: 0",
+      candidateCount: 1,
+      excerpt: "first\rforged\nsecond",
+    };
+    const lines = formatGroup(g);
+    expect(lines.filter((l) => l.startsWith("  cause:"))).toHaveLength(1);
+    expect(lines.filter((l) => l.startsWith("  candidates:"))).toHaveLength(1);
+    expect(stripStyle(lines.join("\n"))).not.toContain("\r");
   });
 
   it("labels an unrecognised diagnosis plainly rather than failing", () => {
