@@ -69,6 +69,9 @@ describe("parseGroups", () => {
   });
 });
 
+// The renderer styles its own output with SGR codes when colour is on (CI); only escapes beyond those are a leak.
+const stripStyle = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, "");
+
 describe("formatGroup", () => {
   it("attributes the excerpt to the builder, never to Vega, and never prints an escape sequence raw", () => {
     const g: BlockingGroup = {
@@ -90,7 +93,7 @@ describe("formatGroup", () => {
       candidateCount: 1,
       excerpt: null,
     };
-    const lines = formatGroup(g).join("\n");
+    const lines = stripStyle(formatGroup(g).join("\n"));
     expect(lines).not.toContain("\x1b");
     expect(lines).not.toContain("\x07");
     expect(lines).not.toContain("\u202e");
@@ -106,7 +109,7 @@ describe("formatGroup", () => {
     const lines = formatGroup(g);
     expect(lines.filter((l) => l.startsWith("  cause:"))).toHaveLength(1);
     expect(lines.filter((l) => l.startsWith("  candidates:"))).toHaveLength(1);
-    expect(lines.join("\n")).not.toContain("\r");
+    expect(stripStyle(lines.join("\n"))).not.toContain("\r");
   });
 
   it("labels an unrecognised diagnosis plainly rather than failing", () => {

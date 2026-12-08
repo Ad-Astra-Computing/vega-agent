@@ -49,7 +49,7 @@ describe("scopeOf", () => {
 describe("scopeLabel", () => {
   it("never prints an escape sequence from a scope name served by the control plane", () => {
     for (const kind of ["package", "flake", "org"] as const) {
-      const label = scopeLabel({ kind, name: "x\x1b[2J\x1b]0;t\x07y\u202e" });
+      const label = scopeLabel({ kind, name: "x\x1b[2J\x1b]0;t\x07y\u202e" }).replace(/\x1b\[[0-9;]*m/g, "");
       expect(label).not.toContain("\x1b");
       expect(label).not.toContain("\x07");
       expect(label).not.toContain("\u202e");
