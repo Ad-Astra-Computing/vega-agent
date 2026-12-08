@@ -153,10 +153,16 @@ export function jsonEvent(obj: unknown): void {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
 }
 
+/** A question needs a person at both ends: piped input would answer it from a
+ * script, and a closed input would leave it waiting for ever. Read at call time. */
+export function canPrompt(): boolean {
+  return Boolean(process.stdin.isTTY && process.stdout.isTTY);
+}
+
 /** A yes/no question. Never answers yes on its own: without a terminal it
  * returns false, so a caller that must not proceed unasked offers --yes. */
 export async function confirm(question: string): Promise<boolean> {
-  if (!isTTY) return false;
+  if (!canPrompt()) return false;
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
     const a = (await rl.question(`${question} [y/N] `)).trim().toLowerCase();

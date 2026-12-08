@@ -14,6 +14,29 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - `vega worker contact show` says when the address was set under the earlier,
   worker-only terms and so receives no builder alerts.
 
+### Fixed
+
+- `vega trust add` and `vega trust remove` treated an empty `--package`,
+  `--flake` or `--org` value as absent, so an unset shell variable silently
+  widened the edge to all builds. A scope option now counts when it is present,
+  an empty value is an error, and giving more than one scope is an error.
+- `vega` no longer answers a confirmation prompt when only standard output is a
+  terminal. The prompt needs an interactive standard input as well, and
+  otherwise declines.
+- The `vega trust add` help example used a scope flag that does not exist.
+- When a confirmation is declined because standard input is not a terminal,
+  `vega trust add`, `vega builder enroll` and `vega worker contact set` now
+  print the `--yes` form to run instead.
+
+### Security
+
+- `vega diagnose` and `vega trust list` strip terminal escape sequences,
+  control characters and bidirectional overrides from the derivation path,
+  the diagnosis code, the builder id and the scope names they print, as they
+  already did for the build excerpt. Those single-value fields also lose line
+  breaks, so a server-supplied value cannot start a forged row, and carriage
+  returns are removed from the excerpt.
+
 ### Added
 
 - `vega verify --pq-key` and `--require-pq` check the ML-DSA-65 signature a
