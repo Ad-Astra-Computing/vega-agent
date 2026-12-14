@@ -48,7 +48,7 @@ program
       "  vega verify /nix/store/<hash>-hello-2.12.1\n" +
       "  vega diff .#my-package\n" +
       "  vega view --format nix-conf\n" +
-      "  vega trust add github:alice --scope hello\n",
+      "  vega trust add github:alice --package hello\n",
   );
 
 registerLogin(program);

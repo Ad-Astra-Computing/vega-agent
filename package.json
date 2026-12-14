@@ -12,16 +12,16 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@noble/curves": "^2.4.0",
-    "@noble/hashes": "^2.3.0",
-    "@noble/post-quantum": "0.7.1",
+    "@noble/curves": "^2.5.0",
+    "@noble/hashes": "^2.5.0",
+    "@noble/post-quantum": "0.8.0",
     "commander": "^15.1.0",
     "picocolors": "^1.1.1",
     "tsx": "^4.23.15",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
-    "@types/node": "^26.6.10",
+    "@types/node": "^26.6.11",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   }
