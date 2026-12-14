@@ -4,7 +4,7 @@ import pc from "picocolors";
 import { controlPlaneFor, safeError } from "../context.js";
 import { githubDeviceToken } from "../github-auth.js";
 import { fetchUncompressed } from "../../src/http/no-compression.js";
-import { success, info, fail, confirm, isTTY } from "../ui.js";
+import { success, info, fail, confirm, canPrompt } from "../ui.js";
 
 export interface BuilderDeps {
   url: string;
@@ -107,7 +107,7 @@ export function registerBuilder(program: Command): void {
       run(async () => {
         const out = opts.out ?? `vega-builder-${label}.credential`;
         const r = await runBuilderEnroll(deps(opts, `vega builder enroll ${label}`), label, { out, yes: opts.yes === true, ask: confirm, say: info });
-        if (r === "declined") fail("aborted (nothing sent).", isTTY ? undefined : [`vega builder enroll ${label} --yes`]);
+        if (r === "declined") fail("aborted (nothing sent).", canPrompt() ? undefined : [`vega builder enroll ${label} --yes`]);
         success(`Builder ${pc.bold(label)} is enrolled. Its credential is in ${pc.bold(out)}, readable only by you.`);
         info(`  Mount it into the builder read-only and set ${pc.cyan("VEGA_BUILDER_CREDENTIAL_FILE")} to its path.`);
       }),

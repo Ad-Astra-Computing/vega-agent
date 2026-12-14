@@ -1,8 +1,9 @@
 import type { Command } from "commander";
 import pc from "picocolors";
 import { requireCredential, authHeaders, safeError, type StoredCredential } from "../context.js";
-import { star, info, success, fail, jsonEvent, isTTY, confirm } from "../ui.js";
+import { star, info, success, fail, jsonEvent, canPrompt, confirm } from "../ui.js";
 import { fetchUncompressed } from "../../src/http/no-compression.js";
+import { sanitizeLine } from "./diagnose.js";
 
 type Scope =
   | { kind: "all" }
@@ -30,10 +31,19 @@ async function resolveBuilder(subject: string): Promise<string> {
   return String(id);
 }
 
-function scopeOf(opts: ScopeOpts): Scope {
-  const given = [opts.package && "--package", opts.flake && "--flake", opts.org && "--org"].filter(Boolean);
+export function scopeOf(opts: ScopeOpts): Scope {
+  // Presence, not truthiness: an empty value (an unset shell variable) must not
+  // fall through to the widest scope.
+  const given = [
+    opts.package !== undefined && "--package",
+    opts.flake !== undefined && "--flake",
+    opts.org !== undefined && "--org",
+  ].filter(Boolean);
   if (given.length > 1) fail(`use at most one of ${given.join(", ")}`);
-  if (opts.package) return { kind: "package", name: opts.package };
+  if (opts.package !== undefined) {
+    if (opts.package.trim() === "") fail("--package needs a package name");
+    return { kind: "package", name: opts.package };
+  }
   if (opts.flake !== undefined) {
     const name = opts.flake.toLowerCase();
     if (!/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9._-]{1,100}$/.test(name)) fail("--flake must be a GitHub owner/repo");
@@ -46,7 +56,9 @@ function scopeOf(opts: ScopeOpts): Scope {
   }
   return { kind: "all" };
 }
-function scopeLabel(s: Scope): string {
+/** Scope names also arrive from the control plane in `trust list`, so they pass the terminal wall. */
+export function scopeLabel(s: Scope): string {
+  if (s.kind !== "all") s = { ...s, name: sanitizeLine(s.name) };
   switch (s.kind) {
     case "all":
       return "all builds";
@@ -108,7 +120,7 @@ export function registerTrust(program: Command): void {
       info(pc.gray("\nThis does NOT give them access to your namespace; it lets their matching"));
       info(pc.gray("build outputs satisfy your Nix substitutions within the scope above.\n"));
       if (!opts.yes && !(await confirm("Continue?"))) {
-        fail("aborted (no trust edge created).", isTTY ? undefined : ["vega trust add <subject> --yes"]);
+        fail("aborted (no trust edge created).", canPrompt() ? undefined : ["vega trust add <subject> --yes"]);
       }
       await postTrust(cred, "/api/trust", builder, scope, opts.acceptUnreproducible);
       success(`You now trust builds from ${pc.bold(subject)} for ${scopeLabel(scope)}.`);
@@ -149,6 +161,6 @@ export function registerTrust(program: Command): void {
         return;
       }
       info(star(`${active.length} trust edge(s):`));
-      for (const e of active) info(`  builder ${pc.bold(e.builder)}: ${scopeLabel(e.scope)}`);
+      for (const e of active) info(`  builder ${pc.bold(sanitizeLine(String(e.builder)))}: ${scopeLabel(e.scope)}`);
     });
 }
