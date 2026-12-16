@@ -24,9 +24,26 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
   terminal. The prompt needs an interactive standard input as well, and
   otherwise declines.
 - The `vega trust add` help example used a scope flag that does not exist.
+- The builder's store content check no longer runs while a job is running, and
+  a check that fails because a job started during it is repeated when the
+  runner is idle instead of stopping the runner and killing the job.
+- The builder keeps the `nix-store` output of a failed content check in
+  `/nix/var/vega-builder/store-corrupt.last` and the log, and of the boot repair
+  in `store-repair.last`. The repair used to overwrite the only copy.
+- The builder records the time of its last maintenance cycle on the `/nix`
+  volume. A restart used to wait the initial hour again, so a runner that
+  restarted after each failed check ran the whole-store check hourly instead of
+  every `VEGA_GC_INTERVAL`.
 - When a confirmation is declined because standard input is not a terminal,
   `vega trust add`, `vega builder enroll` and `vega worker contact set` now
   print the `--yes` form to run instead.
+- The builder's content check reported the runner's own store path as modified
+  on every run. The Actions service client wrote its location cache into that
+  path, because the runner wrapper starts in it and the client fell back to a
+  relative directory. The entrypoint now sets `localappdata` under
+  `RUNNER_ROOT`, and removes a cache directory an earlier start left in the
+  store path, so a volume that already carries the change passes the check
+  again.
 
 ### Security
 

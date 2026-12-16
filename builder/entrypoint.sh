@@ -459,6 +459,7 @@ setup_nix() {
     fi
   fi
   # Before registration, so no job can be reading a path repair rewrites.
+  remove_runner_store_cache
   repair_store_at_boot || exit 1
   # Never register a runner whose own runtime cannot execute a job.
   preflight_boot_closure || exit 1
@@ -484,6 +485,20 @@ stop_runner() {
 # corruption, so the next boot repairs before the runner can take a job.
 STORE_CORRUPT_MARKER="${STORE_CORRUPT_MARKER:-/nix/var/vega-builder/store-corrupt}"
 
+# What Nix printed, kept apart from the marker. The marker is rewritten by the
+# next check and by the boot repair, so these files are the only record of which
+# paths were flagged and why. Nothing deletes them.
+STORE_CHECK_LAST="${STORE_CHECK_LAST:-/nix/var/vega-builder/store-corrupt.last}"
+STORE_REPAIR_LAST="${STORE_REPAIR_LAST:-/nix/var/vega-builder/store-repair.last}"
+
+# Epoch seconds of the last completed maintenance cycle or boot repair, on the
+# /nix volume so a container restart does not start the interval over.
+STORE_MAINT_STAMP="${STORE_MAINT_STAMP:-/nix/var/vega-builder/maintenance-last}"
+
+# Where process names are read from, and how often a deferred check looks again.
+RUNNER_PROC_DIR="${RUNNER_PROC_DIR:-/proc}"
+STORE_VERIFY_POLL="${STORE_VERIFY_POLL:-30}"
+
 # Whether to run the periodic store GC. On by default; off via VEGA_GC in
 # {false,0,off}. Skipped for an EPHEMERAL runner, whose container (and store) is
 # fresh per job, so nothing accumulates to collect.
@@ -505,6 +520,101 @@ store_verify_enabled() {
   return 0
 }
 
+# Write Nix's output to a file that outlives the marker and show the first lines
+# in the container log, with a pointer to the rest.
+keep_store_output() {
+  local file="$1" label="$2" out="$3" n
+  { mkdir -p "$(dirname "$file")" && { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$label"; printf '%s\n' "$out"; } >"$file"; } 2>/dev/null ||
+    echo "vega-builder: cannot write ${file}" >&2
+  n="$(wc -l <<<"$out")"
+  head -n 20 <<<"$out" >&2 || true
+  if [ "$n" -gt 20 ]; then
+    echo "vega-builder: ${n} lines of output in all; the full text is in ${file}" >&2
+  fi
+}
+
+# Whether a job is running: the runner starts one Runner.Worker process per job
+# and none while idle. Read from /proc because the image has no pgrep.
+runner_job_active() {
+  local c name=""
+  for c in "${RUNNER_PROC_DIR}"/*/comm; do
+    [ -r "$c" ] || continue
+    { read -r name <"$c"; } 2>/dev/null || continue
+    [ "$name" = "Runner.Worker" ] && return 0
+  done
+  return 1
+}
+
+# Block until no job is running. Logs when it starts waiting and then hourly,
+# so a long job shows as a deferral in the log and not as a missing check.
+wait_for_idle_runner() {
+  runner_job_active || return 0
+  local start last now
+  start="$(date +%s)"
+  last="$start"
+  echo "vega-builder: a job is running; the store content check waits for it to finish" >&2
+  while runner_job_active; do
+    sleep "$STORE_VERIFY_POLL"
+    now="$(date +%s)"
+    if [ $((now - last)) -ge 3600 ]; then
+      echo "vega-builder: the store content check has waited $((now - start))s for a job to finish" >&2
+      last="$now"
+    fi
+  done
+}
+
+# The content check, run only while no job is. A failure counts as corruption
+# only if no job is running when it ends: a job that started during the check
+# can be writing paths the check reads, so that result is discarded and the
+# check runs once more when the runner is idle. Stopping the runner here would
+# kill that job.
+store_verify_when_idle() {
+  wait_for_idle_runner
+  store_verify_once && return 0
+  runner_job_active || return 1
+  echo "vega-builder: a job started during the content check; discarding its result and checking again when the job finishes" >&2
+  wait_for_idle_runner
+  store_verify_once
+}
+
+# Whole seconds in an integer with an optional s, m, h or d suffix. Fails on
+# anything else so a caller can keep its own default.
+duration_seconds() {
+  local n unit
+  [[ "$1" =~ ^([0-9]{1,9})([smhd]?)$ ]] || return 1
+  n=$((10#${BASH_REMATCH[1]}))
+  unit="${BASH_REMATCH[2]}"
+  case "$unit" in
+    m) n=$((n * 60)) ;;
+    h) n=$((n * 3600)) ;;
+    d) n=$((n * 86400)) ;;
+  esac
+  echo "$n"
+}
+
+record_maintenance_time() {
+  { mkdir -p "$(dirname "$STORE_MAINT_STAMP")" && date +%s >"$STORE_MAINT_STAMP"; } 2>/dev/null ||
+    echo "vega-builder: cannot write ${STORE_MAINT_STAMP}" >&2
+}
+
+# How long to sleep before the first cycle after a start: the rest of the
+# interval since the recorded last maintenance, and never less than the initial
+# delay. Without a usable record (absent, unreadable, in the future, or an
+# interval or delay that is not a duration) it is the initial delay as given.
+maintenance_first_sleep() {
+  local interval="$1" delay="$2" interval_s delay_s stamp="" age remaining
+  if ! interval_s="$(duration_seconds "$interval")" || ! delay_s="$(duration_seconds "$delay")"; then
+    echo "$delay"
+    return
+  fi
+  { read -r stamp <"$STORE_MAINT_STAMP"; } 2>/dev/null || true
+  [[ "$stamp" =~ ^[0-9]{1,12}$ ]] || { echo "$delay"; return; }
+  age=$(($(date +%s) - 10#$stamp))
+  [ "$age" -ge 0 ] || { echo "$delay"; return; }
+  remaining=$((interval_s - age))
+  if [ "$remaining" -gt "$delay_s" ]; then echo "$remaining"; else echo "$delay_s"; fi
+}
+
 # One read-only content check. Nix hashes a fixed-output derivation only at
 # fetch time, so a build killed mid-write can leave a corrupted path that
 # stays registered valid and feeds every later build that uses it. Repairing
@@ -523,7 +633,23 @@ store_verify_once() {
     return 0
   fi
   printf 'corrupt\n%s\n' "$out" >"$STORE_CORRUPT_MARKER" || true
+  keep_store_output "$STORE_CHECK_LAST" "content check failed (exit ${rc})" "$out"
   return 1
+}
+
+# The wrappers start in the runner's store path, where an unredirected Actions
+# service cache lands and changes the path's hash. Removing it restores the
+# built content; the name is fixed and a symlink is never followed.
+remove_runner_store_cache() {
+  [ -n "${RUNNER_DIST:-}" ] || return 0
+  local stray="${RUNNER_DIST}/GitHubActionsService"
+  { [ -d "$stray" ] && [ ! -L "$stray" ]; } || return 0
+  chmod -R u+w -- "$stray" 2>/dev/null || true
+  if rm -rf -- "$stray"; then
+    echo "vega-builder: removed ${stray}, a runner cache written into the store path by an earlier start" >&2
+  else
+    echo "vega-builder: WARNING: could not remove ${stray}; the content check will report the runner's store path as modified" >&2
+  fi
 }
 
 # Repair a store a maintenance check marked, before the runner registers: the
@@ -549,11 +675,13 @@ repair_store_at_boot() {
   out="$(nix-store --verify --check-contents --repair 2>&1)" || rc=$?
   if [ "$rc" -ne 0 ]; then
     printf 'repair-failed\n%s\n' "$out" >"$STORE_CORRUPT_MARKER" || true
-    printf '%s\n' "$out" | tail -n 5 >&2
+    keep_store_output "$STORE_REPAIR_LAST" "repair failed (exit ${rc})" "$out"
     echo "vega-builder: FATAL: the store could not be repaired, so the runner will not register. ${action}" >&2
     return 1
   fi
   rm -f "$STORE_CORRUPT_MARKER" || return 1
+  keep_store_output "$STORE_REPAIR_LAST" "repair succeeded" "$out"
+  record_maintenance_time
   echo "vega-builder: store repaired" >&2
 }
 
@@ -565,29 +693,40 @@ repair_store_at_boot() {
 # (7d, the whole cycle), VEGA_GC_INITIAL_DELAY (1h).
 start_periodic_maintenance() {
   gc_enabled || store_verify_enabled || return 0
-  local older="${VEGA_GC_DELETE_OLDER_THAN:-7d}"
   local interval="${VEGA_GC_INTERVAL:-7d}"
   local delay="${VEGA_GC_INITIAL_DELAY:-1h}"
-  echo "vega-builder: periodic store maintenance enabled (gc: $(gc_enabled && echo on || echo off), content check: $(store_verify_enabled && echo on || echo off), every ${interval}, first after ${delay})" >&2
+  local first shown
+  first="$(maintenance_first_sleep "$interval" "$delay")"
+  shown="$first"
+  [[ "$first" =~ ^[0-9]+$ ]] && shown="${first}s"
+  echo "vega-builder: periodic store maintenance enabled (gc: $(gc_enabled && echo on || echo off), content check: $(store_verify_enabled && echo on || echo off), every ${interval}, first after ${shown})" >&2
   (
-    sleep "$delay"
+    sleep "$first"
     while true; do
-      if gc_enabled; then
-        summary="$(nix-collect-garbage --delete-older-than "$older" 2>&1 | tail -n1)" || true
-        echo "vega-builder: periodic GC: ${summary}" >&2
-      fi
-      if store_verify_enabled; then
-        local t0; t0="$(date +%s)"
-        store_verify_once || stop_runner "the store content check found corrupted paths (${STORE_CORRUPT_MARKER})"
-        echo "vega-builder: store content check passed in $(($(date +%s) - t0))s" >&2
-      fi
-      # GC cannot remove the runner's own runtime once the boot closure is
-      # registered and rooted, but a corrupted database or an operator wiping
-      # /nix can.
-      runner_runtime_missing && stop_runner "the runner's own runtime (${RUNNER_DIST}) is gone from the store"
+      maintenance_cycle
       sleep "$interval"
     done
   ) &
+}
+
+# GC, then the content check, then the runner's own runtime, then the record of
+# when this finished. A failed check ends the process through stop_runner.
+maintenance_cycle() {
+  local older="${VEGA_GC_DELETE_OLDER_THAN:-7d}" summary t0
+  if gc_enabled; then
+    summary="$(nix-collect-garbage --delete-older-than "$older" 2>&1 | tail -n1)" || true
+    echo "vega-builder: periodic GC: ${summary}" >&2
+  fi
+  if store_verify_enabled; then
+    t0="$(date +%s)"
+    store_verify_when_idle || stop_runner "the store content check found corrupted paths (${STORE_CORRUPT_MARKER}, output in ${STORE_CHECK_LAST})"
+    echo "vega-builder: store content check passed in $(($(date +%s) - t0))s" >&2
+  fi
+  # GC cannot remove the runner's own runtime once the boot closure is
+  # registered and rooted, but a corrupted database or an operator wiping
+  # /nix can.
+  runner_runtime_missing && stop_runner "the runner's own runtime (${RUNNER_DIST}) is gone from the store"
+  record_maintenance_time
 }
 
 # The builder's update check (garnix-ci spec 0008, section 5). The release
@@ -787,6 +926,10 @@ run_runner() {
   export RUNNER_ROOT="${RUNNER_ROOT:-/home/runner/actions-runner}"
   export RUNNER_ALLOW_RUNASROOT=1
   mkdir -p "$RUNNER_ROOT"
+
+  # Without localappdata the Actions service client caches into the store path.
+  export localappdata="${localappdata:-${RUNNER_ROOT}/.appdata}"
+  mkdir -p "$localappdata"
 
   # Read and clear both credentials before checking whether registration is
   # even needed: run.sh runs regardless of which branch below fires, as root,
