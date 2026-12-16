@@ -37,6 +37,13 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - When a confirmation is declined because standard input is not a terminal,
   `vega trust add`, `vega builder enroll` and `vega worker contact set` now
   print the `--yes` form to run instead.
+- The builder's content check reported the runner's own store path as modified
+  on every run. The Actions service client wrote its location cache into that
+  path, because the runner wrapper starts in it and the client fell back to a
+  relative directory. The entrypoint now sets `localappdata` under
+  `RUNNER_ROOT`, and removes a cache directory an earlier start left in the
+  store path, so a volume that already carries the change passes the check
+  again.
 
 ### Security
 
