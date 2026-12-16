@@ -178,6 +178,23 @@ Notes:
   retrying the repair until that file is deleted. `VEGA_STORE_VERIFY=false` disables the check; it shares
   `VEGA_GC_INTERVAL`. The check reads every byte of the store, so on a large
   store expect it to take minutes and compete for disk with a build.
+- The content check never starts while a job is running. It waits for the
+  runner's job process to exit, says so in the log when it begins waiting and
+  then once an hour, and runs when the runner is idle. If a job starts during a
+  check and the check fails, the result is discarded and the check runs again
+  when the job has finished, so a failure caused by a job in progress does not
+  stop the runner and kill that job.
+- Nix's output is kept. A failed check prints its first 20 lines to the
+  container log and writes all of it to `/nix/var/vega-builder/store-corrupt.last`;
+  the boot repair writes `/nix/var/vega-builder/store-repair.last`. Neither file
+  is deleted by a repair, so the paths Nix flagged stay available after the
+  restart that repairs them.
+- The time of the last completed cycle or boot repair is kept in
+  `/nix/var/vega-builder/maintenance-last`. After a restart the first cycle
+  runs when `VEGA_GC_INTERVAL` has passed since that time, and never sooner than
+  `VEGA_GC_INITIAL_DELAY`, so a container that restarts does not run the
+  content check once an hour. With no readable record the first cycle runs after
+  `VEGA_GC_INITIAL_DELAY`.
 - **The store has a free-space floor, enforced during a build.** A periodic GC
   runs between builds, so it cannot help when one build produces more garbage
   than the disk has headroom: the build fills the disk first, and on a shared

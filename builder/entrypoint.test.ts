@@ -11,7 +11,9 @@ describe("builder entrypoint", () => {
     const script = fileURLToPath(new URL("./entrypoint.test.sh", import.meta.url));
     const out = execFileSync("bash", [script], { encoding: "utf8" });
     expect(out).toContain("all entrypoint sandbox tests passed");
-  });
+    // The suite waits on short real sleeps (job deferral), so it takes seconds
+    // when the other test files share the machine.
+  }, 30_000);
 
   it("update check: version states, record validation and what it logs (bash)", () => {
     const script = fileURLToPath(new URL("./update-check.test.sh", import.meta.url));
