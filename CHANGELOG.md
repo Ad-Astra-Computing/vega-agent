@@ -191,6 +191,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
   control plane's multipart limit. R2 checks each part against its MD5 only; the
   control plane verifies the assembled NAR's SHA-256 before accepting it. A
   control plane without multipart support still receives a single PUT.
+- `vega monitor` shows your multipart upload sessions as they run: parts
+  confirmed, rate, time taken and how each one ended. Given store paths or
+  hashes, it also follows each output's verdict as `/status/<hash>` reports it.
+  It animates in place on an interactive terminal and prints plain lines on
+  change when piped, in CI or under `NO_COLOR`; `--json` emits NDJSON events
+  instead. It needs a control plane that lists upload sessions.
 
 ## [0.20.2] - 2026-10-23
 

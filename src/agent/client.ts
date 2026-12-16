@@ -300,6 +300,31 @@ const TAKEOVER_MARGIN_MS = 2_000;
  * (a CPU limit, say) that more attempts will not fix. */
 const MAX_TAKEOVERS = 2;
 
+/** Deadline for one poll of a read-only status route. Far under the general
+ * request deadline: a watcher would rather show a stale frame and ask again
+ * than wait two minutes on one answer. */
+const POLL_TIMEOUT_MS = 10_000;
+
+/** One of the caller's sessions as the control plane lists it. `confirmed` is
+ * null for a session that ended without completing: its part records are gone. */
+export interface UploadSessionSummary {
+  sessionId: string;
+  narKey: string;
+  status: "open" | "completing" | "sweeping" | "completed" | "failed" | "aborted";
+  fileSize: number;
+  partCount: number;
+  confirmed: number | null;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
+}
+
+/** The listing, with the server's clock so ages are not skewed by this one. */
+export interface UploadSessionListing {
+  now: number;
+  sessions: UploadSessionSummary[];
+}
+
 /** The control plane's view of a multipart upload session. */
 interface MultipartSession {
   status: "open" | "completing" | "exists";
@@ -932,6 +957,41 @@ export class ControlPlaneClient {
     } catch (e) {
       if (!(e instanceof HttpError) || (e.status !== 404 && e.status !== 409)) throw e;
     }
+  }
+
+  /**
+   * The caller's own multipart upload sessions, live ones first, with the
+   * server's clock (see `vega monitor`). One attempt on a short deadline: a
+   * poller's next tick is its retry, and a retry budget here would only hold a
+   * live view on a frame that is already stale.
+   */
+  async uploadSessions(): Promise<UploadSessionListing> {
+    return await this.authedFetch(
+      `${this.baseUrl}/api/cache/multipart/sessions`,
+      { method: "GET" },
+      "upload sessions",
+      (res) => res.json() as Promise<UploadSessionListing>,
+      POLL_TIMEOUT_MS,
+      1,
+    );
+  }
+
+  /**
+   * The public promotion status of one output, `/api/status/<hash>`, unparsed:
+   * the caller validates it (see `parseReproStatus`). Unauthenticated, as the
+   * route is, so polling it never sends the credential anywhere it is not
+   * needed. One attempt, for the reason {@link uploadSessions} gives.
+   */
+  async outputStatus(hash: string): Promise<unknown> {
+    return await this.fetchWithRetry(
+      `${this.baseUrl}/api/status/${encodeURIComponent(hash)}`,
+      { method: "GET" },
+      `status ${hash}`,
+      POLL_TIMEOUT_MS,
+      (res) => res.json() as Promise<unknown>,
+      undefined,
+      1,
+    );
   }
 
   /** Submit an attestation; returns the promotion decision. */
