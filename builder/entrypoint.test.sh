@@ -133,6 +133,9 @@ sv "ephemeral disables" true  true  1
 # subshell, where a variable assignment would never reach this script.
 sv_tmp="$(mktemp -d)"
 STORE_CORRUPT_MARKER="$sv_tmp/var/store-corrupt"
+STORE_CHECK_LAST="$sv_tmp/var/store-corrupt.last"
+STORE_REPAIR_LAST="$sv_tmp/var/store-repair.last"
+STORE_MAINT_STAMP="$sv_tmp/var/maintenance-last"
 NIXSTORE_LOG="$sv_tmp/calls"
 NIXSTORE_RC=0
 # shellcheck disable=SC2329  # called indirectly, by the functions under test
@@ -190,6 +193,135 @@ rmdir "$STORE_CORRUPT_MARKER"
 }
 unset -f nix-store
 rm -rf "$sv_tmp"
+
+# Store maintenance scheduling. A failed content check stops the container and
+# the restart policy reruns the boot path, so the check must keep its evidence,
+# stay out of a running job's way, and not re-arm the interval on every boot.
+# shellcheck disable=SC2016,SC2034,SC2115  # assertions are eval'd later, so the variables they read look unused
+{
+mt_tmp="$(mktemp -d)"
+STORE_CORRUPT_MARKER="$mt_tmp/var/store-corrupt"
+STORE_CHECK_LAST="$mt_tmp/var/store-check-last"
+STORE_REPAIR_LAST="$mt_tmp/var/store-repair-last"
+STORE_MAINT_STAMP="$mt_tmp/var/store-maintenance-last"
+RUNNER_PROC_DIR="$mt_tmp/proc"
+STORE_VERIFY_POLL=0.02
+NIXSTORE_LOG="$mt_tmp/calls"
+NIXSTORE_SEQ="$mt_tmp/seq"
+mkdir -p "$RUNNER_PROC_DIR"
+# nix-store pops one exit status per call from NIXSTORE_SEQ (0 when empty) and
+# records whether a job was running at the moment of the call. State lives in
+# files because the callers run it inside $(...).
+# shellcheck disable=SC2329  # called indirectly, by the functions under test
+nix-store() {
+  local rc=0
+  if [ -s "$NIXSTORE_SEQ" ]; then
+    rc="$(head -n1 "$NIXSTORE_SEQ")"
+    tail -n +2 "$NIXSTORE_SEQ" >"$NIXSTORE_SEQ.next"; mv "$NIXSTORE_SEQ.next" "$NIXSTORE_SEQ"
+  fi
+  { [ -e "$RUNNER_PROC_DIR/42/comm" ] && echo "job-active $*" || echo "idle $*"; } >>"$NIXSTORE_LOG"
+  if [ "${NIXSTORE_JOB_STARTS:-0}" = 1 ] && [ "$rc" != 0 ]; then
+    mkdir -p "$RUNNER_PROC_DIR/42"; echo Runner.Worker >"$RUNNER_PROC_DIR/42/comm"
+    (sleep 0.15; rm -rf "$RUNNER_PROC_DIR/42") >/dev/null 2>&1 &
+  fi
+  printf 'path /nix/store/aaa-x was modified!\nsecond line\n'
+  return "$rc"
+}
+mt_reset() { : >"$NIXSTORE_LOG"; : >"$NIXSTORE_SEQ"; rm -rf "$mt_tmp/var" "$RUNNER_PROC_DIR/42"; NIXSTORE_JOB_STARTS=0; }
+mt_calls() { wc -l <"$NIXSTORE_LOG" | tr -d ' '; }
+start_job() { mkdir -p "$RUNNER_PROC_DIR/42"; echo Runner.Worker >"$RUNNER_PROC_DIR/42/comm"; }
+stop_job() { rm -rf "$RUNNER_PROC_DIR/42"; }
+
+mt_reset
+rc=0; runner_job_active || rc=$?
+assert "no Runner.Worker means no job"          '[ "$rc" != 0 ]'
+mkdir -p "$RUNNER_PROC_DIR/7"; echo bash >"$RUNNER_PROC_DIR/7/comm"
+rc=0; runner_job_active || rc=$?
+assert "another process is not a job"           '[ "$rc" != 0 ]'
+start_job; rc=0; runner_job_active || rc=$?
+assert "Runner.Worker means a job"              '[ "$rc" = 0 ]'
+stop_job; rm -rf "$RUNNER_PROC_DIR/7"
+
+# A failed check keeps what Nix said, in the log and in a file that outlives
+# the marker and the boot repair.
+mt_reset; echo 1 >"$NIXSTORE_SEQ"
+err="$(store_verify_once 2>&1 >/dev/null)"; rc=$?
+assert "failed check logs the nix output"       '[[ "$err" == *"aaa-x was modified"* ]]'
+assert "failed check keeps the output in a file" 'grep -q "aaa-x was modified" "$STORE_CHECK_LAST"'
+echo 0 >"$NIXSTORE_SEQ"; rc=0; repair_store_at_boot 2>/dev/null || rc=$?
+assert "boot repair succeeds on that marker"    '[ "$rc" = 0 ] && [ ! -e "$STORE_CORRUPT_MARKER" ]'
+assert "the failed-check output survives repair" 'grep -q "aaa-x was modified" "$STORE_CHECK_LAST"'
+assert "boot repair keeps its own output"       'grep -q "second line" "$STORE_REPAIR_LAST"'
+assert "a successful repair counts as a check"  '[ -s "$STORE_MAINT_STAMP" ]'
+mt_reset
+echo 0 >"$NIXSTORE_SEQ"; store_verify_once >/dev/null 2>&1
+assert "a passing check leaves no output file"  '[ ! -e "$STORE_CHECK_LAST" ]'
+
+# Waiting for an idle runner.
+mt_reset; start_job; (sleep 0.15; stop_job) &
+t0=$(date +%s%N); wait_for_idle_runner 2>/dev/null; waited=$(( ($(date +%s%N) - t0) / 1000000 ))
+assert "waits until the job ends"               '[ "$waited" -ge 120 ]'
+mt_reset; t0=$(date +%s%N); wait_for_idle_runner 2>/dev/null; waited=$(( ($(date +%s%N) - t0) / 1000000 ))
+assert "an idle runner does not wait"           '[ "$waited" -lt 200 ]'
+
+mt_reset; start_job; (sleep 0.15; stop_job) &
+echo 0 >"$NIXSTORE_SEQ"; rc=0; store_verify_when_idle 2>/dev/null || rc=$?
+assert "the check never starts during a job"    '[ "$rc" = 0 ] && ! grep -q job-active "$NIXSTORE_LOG"'
+
+mt_reset; echo 1 >"$NIXSTORE_SEQ"; rc=0; store_verify_when_idle 2>/dev/null || rc=$?
+assert "a failure with no job is final"         '[ "$rc" != 0 ] && [ "$(mt_calls)" = 1 ]'
+
+mt_reset; printf '1\n0\n' >"$NIXSTORE_SEQ"; NIXSTORE_JOB_STARTS=1
+rc=0; store_verify_when_idle 2>/dev/null || rc=$?
+assert "a failure beside a job is rechecked idle" '[ "$rc" = 0 ] && [ "$(mt_calls)" = 2 ] && ! tail -n1 "$NIXSTORE_LOG" | grep -q job-active'
+
+mt_reset; printf '1\n1\n' >"$NIXSTORE_SEQ"; NIXSTORE_JOB_STARTS=1
+rc=0; store_verify_when_idle 2>/dev/null || rc=$?
+assert "a failure that repeats is final"        '[ "$rc" != 0 ]'
+mt_reset
+
+# duration_seconds and the first sleep of a cycle.
+for pair in "90:90" "30s:30" "30m:1800" "1h:3600" "7d:604800"; do
+  got="$(duration_seconds "${pair%%:*}")"
+  assert "duration_seconds ${pair%%:*}"         '[ "$got" = "${pair##*:}" ]'
+done
+rc=0; duration_seconds nonsense >/dev/null 2>&1 || rc=$?
+assert "duration_seconds rejects nonsense"      '[ "$rc" != 0 ]'
+
+mt_reset; mkdir -p "$mt_tmp/var"
+assert "no stamp sleeps the initial delay"      '[ "$(maintenance_first_sleep 7d 1h)" = 1h ]'
+date +%s >"$STORE_MAINT_STAMP"
+got="$(maintenance_first_sleep 7d 1h)"
+assert "a fresh stamp sleeps out the interval"  '[ "$got" -gt 604000 ] && [ "$got" -le 604800 ]'
+echo $(( $(date +%s) - 604800 + 600 )) >"$STORE_MAINT_STAMP"
+assert "a stamp near due still waits the delay" '[ "$(maintenance_first_sleep 7d 1h)" = 3600 ]'
+echo $(( $(date +%s) - 700000 )) >"$STORE_MAINT_STAMP"
+assert "an overdue stamp sleeps the initial delay" '[ "$(maintenance_first_sleep 7d 1h)" = 3600 ]'
+echo $(( $(date +%s) + 99999 )) >"$STORE_MAINT_STAMP"
+assert "a stamp in the future is ignored"       '[ "$(maintenance_first_sleep 7d 1h)" = 1h ]'
+echo junk >"$STORE_MAINT_STAMP"
+assert "an unreadable stamp is ignored"         '[ "$(maintenance_first_sleep 7d 1h)" = 1h ]'
+rm -f "$STORE_MAINT_STAMP"
+assert "an unparsable interval keeps the delay" '[ "$(maintenance_first_sleep nonsense 1h)" = 1h ]'
+
+# One cycle: GC, content check, runtime check, then the stamp.
+# The real stop_runner ends the process, so the stub does too and each cycle
+# runs in a subshell.
+# shellcheck disable=SC2329  # called indirectly, by the functions under test
+stop_runner() { echo "$1" >"$mt_tmp/stopped"; exit 1; }
+# shellcheck disable=SC2329
+nix-collect-garbage() { echo "0 store paths deleted, 0.0 KiB freed"; }
+mt_reset; echo 0 >"$NIXSTORE_SEQ"; rm -f "$mt_tmp/stopped"; rc=0
+( VEGA_GC=true VEGA_STORE_VERIFY=true maintenance_cycle ) 2>/dev/null || rc=$?
+assert "a passing cycle writes the stamp"       '[ "$rc" = 0 ] && [ -s "$STORE_MAINT_STAMP" ] && [ ! -e "$mt_tmp/stopped" ]'
+mt_reset; echo 1 >"$NIXSTORE_SEQ"; rm -f "$mt_tmp/stopped"; rc=0
+( VEGA_GC=true VEGA_STORE_VERIFY=true maintenance_cycle ) 2>/dev/null || rc=$?
+assert "a failing cycle stops the runner"       '[ "$rc" != 0 ] && grep -q "corrupted paths" "$mt_tmp/stopped"'
+assert "a failing cycle writes no stamp"        '[ ! -e "$STORE_MAINT_STAMP" ]'
+mt_reset
+}
+unset -f nix-store nix-collect-garbage stop_runner
+rm -rf "$mt_tmp"
 
 # nix_conf_contents: the generated nix.conf must substitute from the Vega cache
 # (with its key trusted) in addition to cache.nixos.org, and still append the
