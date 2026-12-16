@@ -41,7 +41,7 @@ export function brandHeader(): string {
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
-const RESET = "\x1b[0m";
+export const RESET = "\x1b[0m";
 
 /** True when we can safely paint animations: an interactive TTY, color allowed. */
 export const canAnimate = isTTY && !process.env.NO_COLOR && !process.env.CI;
@@ -55,7 +55,7 @@ const RAMP: { rgb: [number, number, number]; base: string }[] = [
   { rgb: [185, 198, 255], base: "\x1b[36m" },
   { rgb: [255, 255, 255], base: "\x1b[1m\x1b[37m" },
 ];
-const fg = (lvl: number): string => {
+export const fg = (lvl: number): string => {
   const c = RAMP[lvl]!;
   return truecolor ? `\x1b[38;2;${c.rgb[0]};${c.rgb[1]};${c.rgb[2]}m` : c.base;
 };
@@ -117,6 +117,18 @@ export async function brandIntro(): Promise<void> {
     restore();
     process.removeListener("SIGINT", onSig);
   }
+}
+
+/** A byte count in binary units, one decimal below ten. */
+export function fmtSize(bytes: number): string {
+  const u = ["B", "KiB", "MiB", "GiB"];
+  let n = bytes;
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  return `${n.toFixed(n < 10 && i > 0 ? 1 : 0)} ${u[i]}`;
 }
 
 export function success(msg: string): void {

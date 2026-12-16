@@ -75,6 +75,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - `vega builder enroll`, `list` and `remove` manage your self-hosted
   builders. Enrolling states what a builder's heartbeat sends and asks,
   then writes a heartbeat-only credential to a file only you can read.
+- `vega monitor` shows your multipart upload sessions as they run: parts
+  confirmed, rate, time taken and how each one ended. Given store paths or
+  hashes, it also follows each output's verdict as `/status/<hash>` reports it.
+  It animates in place on an interactive terminal and prints plain lines on
+  change when piped, in CI or under `NO_COLOR`; `--json` emits NDJSON events
+  instead. It needs a control plane that lists upload sessions.
 
 ## [0.25.0] - 2026-11-25
 

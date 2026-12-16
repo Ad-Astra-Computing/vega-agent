@@ -65,6 +65,7 @@ Quickstart:
 vega init                   # scaffold a CI workflow that caches this repo to Vega
 vega login                  # enroll this machine (GitHub device flow)
 vega push .#my-package      # build locally, upload novel paths to your namespace
+vega monitor /nix/store/<h> # watch your uploads land and an output's verdict, live
 vega verify /nix/store/<h>  # independently verify a build: signature + transparency log + NAR bytes
 vega diff .#my-package      # rebuild locally and check reproducibility; explain any divergence
 vega gate .#my-package      # gate CI on the dependency-closure delta vs a committed baseline
@@ -126,7 +127,7 @@ change-level `assess_change` gate to coding agents over the Model Context
 Protocol, so an agent can check a dependency before installing it.
 
 Full command set: `init`, `login`, `logout`, `whoami`, `status`, `doctor`,
-`report`, `push`, `verify`, `diff`, `gate`, `assess`, `mcp`, `trust`
+`report`, `push`, `monitor`, `verify`, `diff`, `gate`, `assess`, `mcp`, `trust`
 (`add`/`remove`/`list`), `view`, `dashboard`; run `vega <command> --help` for
 details.
 The GitHub token from `login` is used once and never stored; only a short-lived

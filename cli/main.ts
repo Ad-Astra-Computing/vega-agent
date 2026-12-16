@@ -27,6 +27,7 @@ import { registerAssess } from "./commands/assess.js";
 import { registerMcp } from "./commands/mcp.js";
 import { registerInit } from "./commands/init.js";
 import { registerDiagnose } from "./commands/diagnose.js";
+import { registerMonitor } from "./commands/monitor.js";
 
 const program = new Command();
 
@@ -45,6 +46,7 @@ program
       "  vega init\n" +
       "  vega login\n" +
       "  vega push .#my-package\n" +
+      "  vega monitor\n" +
       "  vega verify /nix/store/<hash>-hello-2.12.1\n" +
       "  vega diff .#my-package\n" +
       "  vega view --format nix-conf\n" +
@@ -71,6 +73,7 @@ registerDiagnose(program);
 registerWorker(program);
 registerFleet(program);
 registerBuilder(program);
+registerMonitor(program);
 
 async function run(): Promise<void> {
   // Bare `vega` shows an animated brand splash, then help (not an error).

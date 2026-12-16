@@ -12,18 +12,7 @@ import { fetchUncompressed } from "../../src/http/no-compression.js";
 import { sha256NixHashToBase64 } from "../../src/nix/hash.js";
 import { nixBuild, pathInfoClosure, makeNar } from "../../agent/nix.js";
 import { requireCredential } from "../context.js";
-import { star, success, info, fail, isTTY } from "../ui.js";
-
-function fmtSize(bytes: number): string {
-  const u = ["B", "KiB", "MiB", "GiB"];
-  let n = bytes;
-  let i = 0;
-  while (n >= 1024 && i < u.length - 1) {
-    n /= 1024;
-    i++;
-  }
-  return `${n.toFixed(n < 10 && i > 0 ? 1 : 0)} ${u[i]}`;
-}
+import { star, success, info, fail, isTTY, fmtSize } from "../ui.js";
 
 export function registerPush(program: Command): void {
   program
