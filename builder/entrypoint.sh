@@ -459,6 +459,7 @@ setup_nix() {
     fi
   fi
   # Before registration, so no job can be reading a path repair rewrites.
+  remove_runner_store_cache
   repair_store_at_boot || exit 1
   # Never register a runner whose own runtime cannot execute a job.
   preflight_boot_closure || exit 1
@@ -634,6 +635,21 @@ store_verify_once() {
   printf 'corrupt\n%s\n' "$out" >"$STORE_CORRUPT_MARKER" || true
   keep_store_output "$STORE_CHECK_LAST" "content check failed (exit ${rc})" "$out"
   return 1
+}
+
+# The wrappers start in the runner's store path, where an unredirected Actions
+# service cache lands and changes the path's hash. Removing it restores the
+# built content; the name is fixed and a symlink is never followed.
+remove_runner_store_cache() {
+  [ -n "${RUNNER_DIST:-}" ] || return 0
+  local stray="${RUNNER_DIST}/GitHubActionsService"
+  { [ -d "$stray" ] && [ ! -L "$stray" ]; } || return 0
+  chmod -R u+w -- "$stray" 2>/dev/null || true
+  if rm -rf -- "$stray"; then
+    echo "vega-builder: removed ${stray}, a runner cache written into the store path by an earlier start" >&2
+  else
+    echo "vega-builder: WARNING: could not remove ${stray}; the content check will report the runner's store path as modified" >&2
+  fi
 }
 
 # Repair a store a maintenance check marked, before the runner registers: the
@@ -910,6 +926,10 @@ run_runner() {
   export RUNNER_ROOT="${RUNNER_ROOT:-/home/runner/actions-runner}"
   export RUNNER_ALLOW_RUNASROOT=1
   mkdir -p "$RUNNER_ROOT"
+
+  # Without localappdata the Actions service client caches into the store path.
+  export localappdata="${localappdata:-${RUNNER_ROOT}/.appdata}"
+  mkdir -p "$localappdata"
 
   # Read and clear both credentials before checking whether registration is
   # even needed: run.sh runs regardless of which branch below fires, as root,

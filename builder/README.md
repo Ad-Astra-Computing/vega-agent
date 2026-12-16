@@ -195,6 +195,12 @@ Notes:
   `VEGA_GC_INITIAL_DELAY`, so a container that restarts does not run the
   content check once an hour. With no readable record the first cycle runs after
   `VEGA_GC_INITIAL_DELAY`.
+- The check requires that nothing writes into the runner's own store path.
+  The entrypoint sets `localappdata` to `$RUNNER_ROOT/.appdata`, where the
+  Actions service client keeps its location cache (it otherwise writes into
+  the store path), and at boot removes a `GitHubActionsService` directory an
+  earlier start left there. A `repair-failed` marker from that earlier state
+  still has to be deleted once.
 - **The store has a free-space floor, enforced during a build.** A periodic GC
   runs between builds, so it cannot help when one build produces more garbage
   than the disk has headroom: the build fills the disk first, and on a shared
