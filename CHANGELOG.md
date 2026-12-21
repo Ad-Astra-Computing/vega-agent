@@ -6,6 +6,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-21
+
 ### Changed
 
 - `vega worker contact set` names enrolled builders among the machines it
