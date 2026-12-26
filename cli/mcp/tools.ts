@@ -155,6 +155,7 @@ function shape(r: VerifyResult, narOk: boolean, narChecked: boolean) {
       leafHashOk: t.leafHashOk,
       inclusionOk: t.inclusionOk,
       bindingOk: t.bindingOk,
+      via: t.via,
       scanned: t.scanned,
       ...(t.note !== undefined ? { note: untrusted(t.note, 256) } : {}),
     },

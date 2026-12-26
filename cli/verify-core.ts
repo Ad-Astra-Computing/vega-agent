@@ -222,6 +222,8 @@ export interface VerifyResult {
     leafHashOk: boolean;
     inclusionOk: boolean;
     bindingOk: boolean;
+    /** How the leaf was located: the cache's lookup by store-path hash, or the bounded scan. */
+    via: "lookup" | "scan";
     scanned: number;
     note?: string;
   };
@@ -383,6 +385,71 @@ async function checkRevoked(
   return { revoked: true, ...(hit.reason ? { reason: hit.reason } : {}), ...(hit.at ? { at: hit.at } : {}) };
 }
 
+/**
+ * Ask the cache which leaves mention this store path (GET /log/lookup/<hash>).
+ *
+ * The answer is a hint and is treated as untrusted: a candidate counts only if
+ * its index lies inside the signed tree and its data binds this narinfo, and
+ * the caller still recomputes the leaf hash and checks inclusion against the
+ * signed root. A lying cache can therefore make a build fail, never pass, which
+ * is no more than withholding /log/entry could already do.
+ *
+ * Returns the first binding candidate, null when the cache answered and none
+ * binds, or undefined when the route is absent or its answer is malformed.
+ */
+async function lookupLeaf(
+  fetcher: Fetcher,
+  info: NarInfo,
+  size: number,
+): Promise<{ index: number; data: string } | null | undefined> {
+  const hash = info.storePath.slice("/nix/store/".length, "/nix/store/".length + 32);
+  let body: unknown;
+  try {
+    const res = await fetcher(`/log/lookup/${hash}`);
+    if (!res.ok) return undefined;
+    body = await res.json();
+  } catch {
+    return undefined;
+  }
+  const entries = (body as { entries?: unknown } | null)?.entries;
+  if (!Array.isArray(entries)) return undefined;
+  for (const e of entries) {
+    if (e === null || typeof e !== "object") continue;
+    const { index, data } = e as { index?: unknown; data?: unknown };
+    if (!Number.isInteger(index) || (index as number) < 0 || (index as number) >= size) continue;
+    if (typeof data !== "string") continue;
+    const leaf = parseLeaf(data);
+    if (leaf && leafBindsNarInfo(leaf, info)) return { index: index as number, data };
+  }
+  return null;
+}
+
+/**
+ * Walk the log NEWEST-first for a cache without the lookup route. A promotion
+ * leaf is appended at the end, so an oldest-first walk would never reach recent
+ * promotions once the log outgrows the cap. The walk is bounded by an explicit
+ * cap or MAX_SCAN_DEFAULT, never by the cache's self-reported size alone (a
+ * hostile cache could claim a huge size).
+ */
+async function scanForLeaf(
+  fetcher: Fetcher,
+  info: NarInfo,
+  size: number,
+  maxScan: number | undefined,
+  progress: { scanned: number },
+): Promise<{ index: number; data: string } | null> {
+  const cap = maxScan !== undefined && maxScan > 0 ? Math.floor(maxScan) : MAX_SCAN_DEFAULT;
+  const limit = Math.min(cap, size);
+  for (let n = 0; n < limit; n++) {
+    const i = size - 1 - n;
+    progress.scanned = n + 1;
+    const entry = (await getJson(fetcher, `/log/entry/${i}`)) as { index: number; data: string };
+    const leaf = parseLeaf(entry.data);
+    if (leaf && leafBindsNarInfo(leaf, info)) return { index: i, data: entry.data };
+  }
+  return null;
+}
+
 export async function verifyBuild(opts: VerifyOptions): Promise<VerifyResult> {
   const { fetcher, info, publicKey, pqKey, sharedKeyName } = opts;
   if (publicKey === undefined && pqKey === undefined) throw new Error("verifyBuild needs a trusted key");
@@ -414,6 +481,7 @@ export async function verifyBuild(opts: VerifyOptions): Promise<VerifyResult> {
       leafHashOk: false,
       inclusionOk: false,
       bindingOk: false,
+      via: "scan",
       scanned: 0,
     },
     revocation: { revoked: null },
@@ -446,36 +514,26 @@ export async function verifyBuild(opts: VerifyOptions): Promise<VerifyResult> {
   if (pqKey !== undefined) result.pq = { keyName: pqKey.name, narinfo: pqNarinfo!, sth: pqSth!, required };
   result.transparency.sthVerified = publicKey !== undefined ? verifySth(publicKey, sth) : pqSth === "ok";
 
-  // 3. Locate the promotion leaf for this exact build by scanning the log. The
-  // log is append-only (index 0 is the oldest entry), so scan NEWEST-first: a
-  // build's promotion leaf is appended at the end, and once the log outgrows the
-  // scan cap an oldest-first walk would never reach recent promotions and would
-  // wrongly report a valid build as absent. The scan is bounded by an explicit
-  // cap or MAX_SCAN_DEFAULT, never by the cache's self-reported size alone (a
-  // hostile cache could claim a huge size).
+  // 3. Locate the promotion leaf for this exact build. The cache's lookup by
+  // store-path hash comes first; a cache that predates it gets the bounded scan.
   const size = Number.isFinite(sth.size) && sth.size > 0 ? Math.floor(sth.size) : 0;
-  const cap = opts.maxScan !== undefined && opts.maxScan > 0 ? Math.floor(opts.maxScan) : MAX_SCAN_DEFAULT;
-  const limit = Math.min(cap, size);
-  let index: number | null = null;
-  let entryData: string | null = null;
-  for (let n = 0; n < limit; n++) {
-    const i = size - 1 - n; // newest entry first
-    result.transparency.scanned = n + 1;
-    const entry = (await getJson(fetcher, `/log/entry/${i}`)) as { index: number; data: string };
-    const leaf = parseLeaf(entry.data);
-    if (leaf && leafBindsNarInfo(leaf, info)) {
-      index = i;
-      entryData = entry.data;
-      break;
-    }
+  const lookup = await lookupLeaf(fetcher, info, size);
+  let found: { index: number; data: string } | null;
+  if (lookup !== undefined) {
+    result.transparency.via = "lookup";
+    found = lookup;
+  } else {
+    found = await scanForLeaf(fetcher, info, size, opts.maxScan, result.transparency);
   }
-  if (index === null || entryData === null) {
+  if (found === null) {
+    const limit = result.transparency.scanned;
     result.transparency.note =
-      limit < sth.size
+      result.transparency.via === "scan" && limit < sth.size
         ? `no matching promotion leaf in the most recent ${limit} of ${sth.size} entries`
         : `no promotion leaf for this build in the log (${sth.size} entries)`;
     return result;
   }
+  const { index, data: entryData } = found;
   result.transparency.found = true;
   result.transparency.index = index;
   result.transparency.bindingOk = true; // leafBindsNarInfo already held to get here
