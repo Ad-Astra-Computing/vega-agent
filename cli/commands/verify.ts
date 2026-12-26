@@ -375,9 +375,11 @@ export function registerVerify(program: Command): void {
         }
 
         info(star(`Verifying ${pc.bold(result.storePath)}`));
-        const rows: [string, string][] = [
-          [`Signature (${sig.keyName})`, `${tick(sig.ok)}  ${sig.scope}`],
-        ];
+        // With only an ML-DSA key trusted, the signature check IS the ML-DSA
+        // check; a separate row would print the ML-DSA key name twice, once
+        // where an Ed25519 key is expected.
+        const pqOnly = result.pq !== undefined && sig.keyName === result.pq.keyName;
+        const rows: [string, string][] = pqOnly ? [] : [[`Ed25519 signature (${sig.keyName})`, `${tick(sig.ok)}  ${sig.scope}`]];
         // Always shown. A reader who does not see the row cannot tell a binding
         // that stands from one nobody asked about.
         rows.push([
@@ -392,13 +394,18 @@ export function registerVerify(program: Command): void {
           rows.push(["Signed tree head", tick(t.sthVerified)]);
           rows.push([
             "In transparency log",
-            t.found ? `${tick(true)}  entry #${t.index} (scanned ${t.scanned})` : pc.red("not found"),
+            t.found
+              ? `${tick(true)}  entry #${t.index}${t.via === "scan" ? ` (scanned ${t.scanned})` : ""}`
+              : pc.red("not found"),
           ]);
           if (t.found) rows.push(["Inclusion proof", `${tick(t.leafHashOk && t.inclusionOk)}`]);
         }
         if (result.pq !== undefined) {
           const pqLabel = (state: string): string => (state === "ok" ? tick(true) : state === "invalid" ? tick(false) : pc.yellow(state));
-          rows.push([`ML-DSA signature (${result.pq.keyName})`, pqLabel(result.pq.narinfo)]);
+          rows.push([
+            `ML-DSA signature (${result.pq.keyName})`,
+            pqOnly ? `${pqLabel(result.pq.narinfo)}  ${sig.scope}` : pqLabel(result.pq.narinfo),
+          ]);
           if (result.pq.sth !== "not-applicable") rows.push(["ML-DSA tree head cosignature", pqLabel(result.pq.sth)]);
         }
         if (nar) rows.push(["NAR bytes", `${tick(nar.ok)}  ${pc.gray(nar.detail)}`]);
