@@ -19,6 +19,7 @@ const result = (over: Partial<VerifyResult> = {}): VerifyResult => ({
     leafHashOk: true,
     inclusionOk: true,
     bindingOk: true,
+    via: "lookup",
     scanned: 1,
   },
   revocation: { revoked: false },

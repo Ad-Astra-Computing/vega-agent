@@ -6,6 +6,16 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+### Fixed
+
+- `vega verify` locates a build's transparency log entry with the cache's
+  lookup by store-path hash. It walked the log one entry at a time and gave up
+  after the newest 10,000, so a build promoted before them failed as not logged
+  after about 20 minutes. The entry the cache returns is still checked against
+  the signed tree head. A cache without the lookup gets the old bounded scan.
+- With only an ML-DSA key trusted, `vega verify` no longer prints the ML-DSA key
+  name on a second signature row. The Ed25519 row is now labelled as such.
+
 ## [0.26.0] - 2026-12-21
 
 ### Changed

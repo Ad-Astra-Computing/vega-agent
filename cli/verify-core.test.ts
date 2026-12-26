@@ -31,6 +31,10 @@ function scenario(
     tamper?: (f: Fixture) => void;
     revocations?: (f: Fixture) => unknown[];
     revCosign?: "good" | "bad";
+    /** Serve /log/lookup/<hash>. Absent models a cache that predates the route. */
+    lookup?: (f: Fixture) => unknown;
+    /** Records every path the verifier requests. */
+    requested?: string[];
   } = {},
 ) {
   const master = generateKeyPair(opts.keyName ?? "vega-cache-1").secret;
@@ -87,6 +91,7 @@ function scenario(
 
   const narinfoText = formatNarInfo(f.info);
   const fetcher: Fetcher = async (path) => {
+    opts.requested?.push(path);
     // A healthy cache answers the revocation list, signed the way the control
     // plane signs it. `revocations` lets a case publish a real revocation.
     const revList = opts.revocations ? opts.revocations(f) : [];
@@ -118,6 +123,7 @@ function scenario(
     f.leavesData.forEach((data, i) => {
       map[`/log/entry/${i}`] = { index: i, data };
     });
+    if (opts.lookup) map[`/log/lookup/${f.hashId}`] = opts.lookup(f);
     const v = map[path];
     if (v === undefined) return { ok: false, status: 404, text: async () => "", json: async () => ({}) };
     return {
@@ -380,6 +386,103 @@ describe("verifyBuild", () => {
     expect(r.transparency.found).toBe(true);
     expect(r.transparency.index).toBe(2);
     expect(r.transparency.scanned).toBe(2);
+  });
+});
+
+/** What a current cache answers: every leaf for the path, newest first. */
+function honestLookup(f: Fixture): unknown {
+  const entries = f.leavesData
+    .map((data, index) => ({ index, data }))
+    .filter((e) => e.data.includes(`/nix/store/${f.hashId}-`))
+    .reverse();
+  return { hash: f.hashId, entries };
+}
+
+describe("verifyBuild locating the leaf by lookup", () => {
+  const run = (s: ReturnType<typeof scenario>, maxScan?: number) =>
+    verifyBuild({
+      fetcher: s.fetcher,
+      revocation: { fetcher: s.fetcher, sharedKey: s.sharedPub },
+      info: s.info.info,
+      publicKey: s.pub,
+      sharedKeyName: "vega-cache-1",
+      ...(maxScan === undefined ? {} : { maxScan }),
+    });
+
+  it("finds a leaf older than the scan window without walking the log", async () => {
+    // The production log holds far more entries than any scan can reach, so a
+    // promotion from before the newest window has to be found by lookup.
+    const requested: string[] = [];
+    const s = scenario({ lookup: honestLookup, requested });
+    const r = await run(s, 1);
+    expect(r.transparency.found).toBe(true);
+    expect(r.transparency.index).toBe(2);
+    expect(r.transparency.via).toBe("lookup");
+    expect(r.transparency.scanned).toBe(0);
+    expect(fullyVerified(r)).toBe(true);
+    expect(requested.filter((p) => p.startsWith("/log/entry/"))).toEqual([]);
+  });
+
+  it("does not pass a leaf the lookup forged, even when it binds the narinfo", async () => {
+    // The lookup is untrusted. A cache that answers with a fabricated leaf for
+    // the right index must fail on the inclusion proof against the signed root.
+    const s = scenario({
+      lookup: (f) => {
+        const forged = JSON.parse(f.leavesData[f.promotionIndex]!);
+        forged.agreedSince = 1;
+        return { hash: f.hashId, entries: [{ index: f.promotionIndex, data: JSON.stringify(forged) }] };
+      },
+    });
+    const r = await run(s);
+    expect(r.transparency.found).toBe(true);
+    expect(r.transparency.leafHashOk).toBe(false);
+    expect(fullyVerified(r)).toBe(false);
+  });
+
+  it("skips candidates that do not bind and takes the first that does", async () => {
+    const s = scenario({
+      lookup: (f) => ({
+        hash: f.hashId,
+        entries: [
+          { index: 3, data: f.leavesData[3] },
+          { index: 1.5, data: f.leavesData[f.promotionIndex] },
+          { index: -1, data: f.leavesData[f.promotionIndex] },
+          { index: 99, data: f.leavesData[f.promotionIndex] },
+          { index: f.promotionIndex, data: f.leavesData[f.promotionIndex] },
+        ],
+      }),
+    });
+    const r = await run(s);
+    expect(r.transparency.index).toBe(2);
+    expect(r.transparency.via).toBe("lookup");
+    expect(fullyVerified(r)).toBe(true);
+  });
+
+  it("reports absence from an empty lookup without falling back to a scan", async () => {
+    // A scan would cost one request per entry and the same cache serves both,
+    // so it adds time without adding assurance.
+    const requested: string[] = [];
+    const s = scenario({ lookup: (f) => ({ hash: f.hashId, entries: [] }), requested });
+    const r = await run(s);
+    expect(r.transparency.found).toBe(false);
+    expect(r.transparency.via).toBe("lookup");
+    expect(r.transparency.note).toMatch(/no promotion leaf for this build in the log/);
+    expect(requested.filter((p) => p.startsWith("/log/entry/"))).toEqual([]);
+  });
+
+  it("falls back to the bounded scan on a cache without the lookup route", async () => {
+    const s = scenario();
+    const r = await run(s);
+    expect(r.transparency.found).toBe(true);
+    expect(r.transparency.via).toBe("scan");
+    expect(r.transparency.scanned).toBe(2);
+  });
+
+  it("falls back to the scan when the lookup answer is malformed", async () => {
+    const s = scenario({ lookup: () => ({ entries: "nope" }) });
+    const r = await run(s);
+    expect(r.transparency.found).toBe(true);
+    expect(r.transparency.via).toBe("scan");
   });
 });
 
