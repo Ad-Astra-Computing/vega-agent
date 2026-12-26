@@ -12,9 +12,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@noble/curves": "^2.5.0",
-    "@noble/hashes": "^2.5.0",
-    "@noble/post-quantum": "0.8.0",
+    "@noble/curves": "^2.5.2",
+    "@noble/hashes": "^2.5.1",
+    "@noble/post-quantum": "0.8.1",
     "commander": "^15.1.0",
     "picocolors": "^1.1.1",
     "tsx": "^4.23.16",
@@ -22,7 +22,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   }
 }
